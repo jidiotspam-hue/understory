@@ -717,6 +717,9 @@
     </div>
   </div>
 
+  <!-- Relay Adaptive Quality Switcher Bar -->
+  <div id="quality-bar" class="mirror-bar" hidden></div>
+
   <!-- Server / Mirror Switcher Bar (prevents dead host / Database Error lockouts) -->
   <div id="mirror-bar" class="mirror-bar" hidden></div>
 
@@ -925,6 +928,7 @@
       });
     }
 
+    const qualityBar = document.getElementById('quality-bar');
     const mirrorBar = document.getElementById('mirror-bar');
     const playlistDeck = document.getElementById('playlist-deck');
     const playlistHeading = document.getElementById('playlist-heading');
@@ -937,6 +941,10 @@
     let activePlaylist = [];
     let activeEpIdx = 0;
     let activeCharFilter = 'all';
+    let relaySession = null;
+    let streamMountToken = 0;
+    let resolvedPlayUrl = '';
+    let stallTimer = null;
 
     function renderMirrors(item) {
       if (!mirrorBar) return;
@@ -1065,9 +1073,146 @@
     if (prevEpBtn) prevEpBtn.addEventListener('click', () => loadPlaylistEpisode(activeEpIdx - 1));
     if (nextEpBtn) nextEpBtn.addEventListener('click', () => loadPlaylistEpisode(activeEpIdx + 1));
 
+    function clearQualityBar() {
+      relaySession = null;
+      if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+      if (qualityBar) {
+        qualityBar.hidden = true;
+        qualityBar.replaceChildren();
+      }
+    }
+
+    function renderQualityBar(session) {
+      if (!qualityBar || !session || session.options.length <= 1) {
+        if (qualityBar) { qualityBar.hidden = true; qualityBar.replaceChildren(); }
+        return;
+      }
+      const nodes = [];
+      const label = document.createElement('span');
+      label.className = 'mirror-label';
+      const mbps = session.info && session.info.bitrate ? ` (${(session.info.bitrate / 1e6).toFixed(1)} Mbps src)` : '';
+      label.textContent = `⚡ Stream Quality${mbps}:`;
+      nodes.push(label);
+
+      session.options.forEach((opt) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `mirror-chip ${opt.id === session.activeId ? 'active' : ''}`;
+        btn.textContent = opt.label;
+        btn.addEventListener('click', () => {
+          if (session.activeId === opt.id) return;
+          try { localStorage.setItem('understory_relay_quality', opt.id); } catch (e) {}
+          const resumeAt = Number.isFinite(nativeVideo.currentTime) ? nativeVideo.currentTime : 0;
+          const shouldPlay = !nativeVideo.paused || resumeAt === 0;
+          activateRelayQuality(session, opt.id, resumeAt, shouldPlay);
+        });
+        nodes.push(btn);
+      });
+
+      qualityBar.replaceChildren(...nodes);
+      qualityBar.hidden = false;
+    }
+
+    function activateRelayQuality(session, qualityId, resumeAt = 0, shouldPlay = true) {
+      const opt = session.options.find((o) => o.id === qualityId) || session.options[0];
+      if (!opt) return;
+      session.activeId = opt.id;
+      session.activeTag = opt.tag;
+      resolvedPlayUrl = opt.url;
+      renderQualityBar(session);
+      if (directStreamBtn) {
+        directStreamBtn.href = session.directUrl;
+        directStreamBtn.hidden = false;
+      }
+      if (localMediaPrompt) localMediaPrompt.style.display = 'none';
+      if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+
+      nativeVideo.onerror = () => {
+        if (session !== relaySession) return;
+        if (opt.id !== 'direct' && !session.triedDirectFallback) {
+          session.triedDirectFallback = true;
+          const backAt = Number.isFinite(nativeVideo.currentTime) ? nativeVideo.currentTime : resumeAt;
+          activateRelayQuality(session, 'direct', backAt, true);
+          return;
+        }
+        if (localMediaPrompt && localMediaMsg) {
+          localMediaMsg.textContent = `📁 Stored on Mac's Disk: ${session.filename}`;
+          localMediaPrompt.style.display = 'flex';
+          if (streamServerInput && !streamServerInput.value) {
+            streamServerInput.value = 'http://10.10.42.107:8888';
+          }
+        }
+      };
+
+      if (resumeAt > 0.5) {
+        nativeVideo.addEventListener('loadedmetadata', () => {
+          if (session !== relaySession) return;
+          try { nativeVideo.currentTime = resumeAt; } catch (e) {}
+          if (shouldPlay) nativeVideo.play().catch(() => {});
+        }, { once: true });
+      }
+
+      nativeVideo.src = opt.url;
+      nativeVideo.muted = isMuted;
+      nativeVideo.volume = currentVolume / 100;
+      if (shouldPlay && resumeAt <= 0.5) {
+        nativeVideo.play().catch(() => {});
+      }
+      updatePlaybackReadout();
+    }
+
+    async function setupRelayStream(base, filename, mountId) {
+      const encName = encodeURIComponent(filename);
+      const directUrl = base + 'media/' + encName;
+      const canNativeHls = Boolean(nativeVideo.canPlayType && nativeVideo.canPlayType('application/vnd.apple.mpegurl'));
+
+      let info = null;
+      if (canNativeHls) {
+        try {
+          const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(3000)
+            : undefined;
+          const res = await fetch(`${base}hls/${encName}/info`, { cache: 'no-store', signal });
+          if (res.ok) info = await res.json();
+        } catch (e) {}
+      }
+      if (mountId !== streamMountToken) return;
+
+      const options = [];
+      const srcResTag = info && info.height >= 2160 ? '4K' : (info && info.height ? `${info.height}p` : 'Original');
+      options.push({ id: 'direct', label: `💎 ${srcResTag} Direct`, tag: `💎 ${srcResTag} Direct`, url: directUrl });
+      if (canNativeHls && info && info.has_ffmpeg) {
+        options.push(
+          { id: '1080p', label: '⚡ Smooth 1080p', tag: '⚡ 1080p HLS', url: `${base}hls/${encName}/1080p.m3u8` },
+          { id: '720p', label: '📱 Saver 720p', tag: '📱 720p HLS', url: `${base}hls/${encName}/720p.m3u8` }
+        );
+      }
+
+      let savedQ = null;
+      try { savedQ = localStorage.getItem('understory_relay_quality'); } catch (e) {}
+      let initialId = 'direct';
+      if (savedQ && options.some((o) => o.id === savedQ)) {
+        initialId = savedQ;
+      }
+
+      const session = {
+        filename,
+        directUrl,
+        info,
+        options,
+        activeId: initialId,
+        activeTag: '',
+        triedDirectFallback: false,
+      };
+      relaySession = session;
+      activateRelayQuality(session, initialId, 0, true);
+    }
+
     function mountStream(item, skipMirrorsRender = false, skipPlaylistInit = false) {
       if (!item) return;
+      const mountId = ++streamMountToken;
       currentItem = item;
+      clearQualityBar();
       mediaTitle.textContent = item.title || 'Studio Stream';
       const metaParts = [
         item.franchiseName || item.franchise,
@@ -1085,27 +1230,32 @@
       let rawUrl = item.embedUrl || item.directUrl;
       if (!rawUrl) return;
 
-      // When served by the phone relay (any host other than GitHub Pages), local
-      // file:// sources map to the relay's same-origin /media/ path (HTTPS via tunnel).
       const onRelay = location.protocol.startsWith('http') && !location.hostname.endsWith('github.io');
-      if (onRelay && rawUrl.startsWith('file://')) {
-        const filename = rawUrl.split('/').pop();
-        rawUrl = new URL('media/' + encodeURIComponent(filename), location.href).toString();
-      } else {
-        const streamServer = localStorage.getItem('understory_stream_server');
-        if (streamServer && rawUrl.startsWith('file://')) {
-          const filename = rawUrl.split('/').pop();
-          rawUrl = streamServer.replace(/\/$/, '') + '/' + filename;
+      const streamServer = localStorage.getItem('understory_stream_server');
+      let relayBaseForFile = null;
+      if (rawUrl.startsWith('file://')) {
+        if (onRelay) {
+          relayBaseForFile = new URL('.', location.href).toString();
+        } else if (streamServer) {
+          relayBaseForFile = streamServer.replace(/\/$/, '') + '/';
         }
       }
 
       standbyBox.style.display = 'none';
 
-      if (isDirectVideoUrl(rawUrl)) {
+      if (relayBaseForFile) {
+        const filename = decodeURIComponent(rawUrl.split('/').pop());
+        videoFrame.style.display = 'none';
+        videoFrame.src = 'about:blank';
+        nativeVideo.style.display = 'block';
+        resolvedPlayUrl = relayBaseForFile + 'media/' + encodeURIComponent(filename);
+        setupRelayStream(relayBaseForFile, filename, mountId);
+      } else if (isDirectVideoUrl(rawUrl)) {
         // Native HTML5 Player: Full direct 1080p/4K, zero ads, zero redirects
         videoFrame.style.display = 'none';
         videoFrame.src = 'about:blank';
         nativeVideo.style.display = 'block';
+        resolvedPlayUrl = rawUrl;
 
         const isLocalFile = rawUrl.startsWith('file://');
         const filename = decodeURIComponent(rawUrl.split('/').pop());
@@ -1145,13 +1295,14 @@
         videoFrame.style.display = 'block';
         videoFrame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-presentation');
         videoFrame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-        videoFrame.src = optimizeStreamUrl(rawUrl);
+        resolvedPlayUrl = optimizeStreamUrl(rawUrl);
+        videoFrame.src = resolvedPlayUrl;
       }
 
       if (ambientGlow) ambientGlow.classList.add('active');
 
       if (directStreamBtn) {
-        directStreamBtn.href = item.directUrl || rawUrl;
+        directStreamBtn.href = resolvedPlayUrl || item.directUrl || rawUrl;
         directStreamBtn.hidden = false;
       }
     }
@@ -1237,8 +1388,8 @@
     // Picture-in-Picture / Pop-out Window
     function openPopOut() {
       if (!currentItem) return;
-      const url = currentItem.embedUrl || currentItem.directUrl;
-      if (!url) return;
+      const url = resolvedPlayUrl || currentItem.embedUrl || currentItem.directUrl;
+      if (!url || url.startsWith('file://')) return;
       const w = 960;
       const h = 540;
       const left = Math.max(0, Math.floor((screen.width - w) / 2));
@@ -1350,6 +1501,7 @@
         if (ambientGlow) ambientGlow.classList.remove('active');
         document.title = 'Notes & Drafts';
         if (nativeVideo && nativeVideo.style.display !== 'none') {
+          nativeVideo.dataset.resumeTime = String(nativeVideo.currentTime || 0);
           nativeVideo.pause();
           nativeVideo.dataset.tempSrc = nativeVideo.src;
           nativeVideo.src = '';
@@ -1363,8 +1515,15 @@
         if (ambientGlow && currentItem) ambientGlow.classList.add('active');
         document.title = (currentItem && currentItem.title) ? `${currentItem.title} • understory` : 'understory • player';
         if (nativeVideo && nativeVideo.dataset.tempSrc) {
+          const resumeAt = parseFloat(nativeVideo.dataset.resumeTime || '0');
+          if (resumeAt > 0.5) {
+            nativeVideo.addEventListener('loadedmetadata', () => {
+              try { nativeVideo.currentTime = resumeAt; } catch (e) {}
+              nativeVideo.play().catch(() => {});
+            }, { once: true });
+          }
           nativeVideo.src = nativeVideo.dataset.tempSrc;
-          nativeVideo.play().catch(() => {});
+          if (resumeAt <= 0.5) nativeVideo.play().catch(() => {});
         }
         if (videoFrame.dataset.tempSrc) {
           videoFrame.src = videoFrame.dataset.tempSrc;
@@ -1411,8 +1570,7 @@
       }
     });
 
-    // Live playback readout: confirms the real decoded resolution (4K = 3840x2160),
-    // how much is buffered ahead, and any dropped frames.
+    // Live playback readout: confirms decoded resolution, buffered seconds ahead, and active stream mode.
     function updatePlaybackReadout() {
       if (!nativeVideo || nativeVideo.style.display === 'none' || !nativeVideo.videoWidth) return;
       let ahead = 0;
@@ -1428,12 +1586,25 @@
       const w = nativeVideo.videoWidth, h = nativeVideo.videoHeight;
       const tag = h >= 2160 ? '4K' : (h >= 1440 ? '1440p' : (h >= 1080 ? '1080p' : h + 'p'));
       const rt = document.getElementById('res-tag'); if (rt) rt.textContent = tag;
-      statusLine.textContent = `${tag} ${w}×${h} • buffered ${ahead.toFixed(0)}s` +
+      const modeTag = relaySession && relaySession.activeTag ? `${relaySession.activeTag} • ` : '';
+      statusLine.textContent = `${modeTag}${tag} ${w}×${h} • buffered ${ahead.toFixed(0)}s` +
         (q && q.droppedVideoFrames ? ` • dropped ${q.droppedVideoFrames}` : '');
     }
     if (nativeVideo) {
       nativeVideo.addEventListener('loadedmetadata', updatePlaybackReadout);
       nativeVideo.addEventListener('resize', updatePlaybackReadout);
+      nativeVideo.addEventListener('playing', () => {
+        if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+        updatePlaybackReadout();
+      });
+      nativeVideo.addEventListener('waiting', () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          if (relaySession && relaySession.activeId === 'direct' && relaySession.options.some((o) => o.id === '1080p')) {
+            statusLine.textContent = 'Buffering on Direct — tap ⚡ Smooth 1080p or 📱 Saver 720p above for lower-bitrate relay playback';
+          }
+        }, 3000);
+      });
       setInterval(updatePlaybackReadout, 3000);
     }
 

@@ -714,6 +714,26 @@
     return null;
   }
 
+  function probeGifAlive(gifUrl, timeoutMs) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      img.onload = () => done(true);
+      img.onerror = () => done(false);
+      img.src = gifUrl + '?t=' + Date.now();
+    });
+  }
+
   async function resolveRelay() {
     if (!onGithubPages || VIDEO_DATA.length === 0) return;
     const pass = sessionStorage.getItem('understory_session_pass');
@@ -729,24 +749,19 @@
         relayWhy = 'Mac relay is marked offline';
         if (info && info.url) {
           relayWhy = 'cannot reach ' + new URL(info.url).hostname + ' (blocked by network/extension, or tunnel down)';
-          const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), 10000);
+          const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(10000)
+            : undefined;
+          let alive = false;
           try {
-            let alive = false;
-            try {
-              const res = await fetch(info.url + 'ping', { signal: ctrl.signal });
-              if (res.ok) alive = true;
-            } catch (err1) {
-              // Fallback to no-cors probe to bypass browser extension / strict CORS restrictions
-              try {
-                const noCorsRes = await fetch(info.url + 'ping', { mode: 'no-cors', signal: ctrl.signal });
-                if (noCorsRes) alive = true;
-              } catch (err2) {}
-            }
-            if (alive) { next = info.url; relayWhy = ''; }
-          } finally {
-            clearTimeout(t);
+            const res = await fetch(info.url + 'ping', { cache: 'no-store', signal });
+            if (res.ok) alive = true;
+          } catch (err1) {
+            // Do not use no-cors fetch (it resolves true on Cloudflare 502/530 error pages);
+            // verify HTTP 200 image bytes strictly via ping.gif instead.
+            alive = await probeGifAlive(info.url + 'ping.gif', 8000);
           }
+          if (alive) { next = info.url; relayWhy = ''; }
         }
       }
     } catch (e) { next = null; }
@@ -755,7 +770,16 @@
     setRelayUI(next ? 'online' : 'offline');
     if (before !== next && VIDEO_DATA.length) {
       render();
+      if (shieldDialog && shieldDialog.open && selectedVideo && modalPlayerAnchor) {
+        modalPlayerAnchor.href = getPlayerHref(selectedVideo);
+      }
       showToast(next ? 'Phone relay connected — disk videos will play' : 'Phone relay offline');
+    }
+  }
+
+  function onVisibilityChangeForRelay() {
+    if (document.visibilityState === 'visible' && onGithubPages && VIDEO_DATA.length > 0) {
+      resolveRelay();
     }
   }
 
@@ -764,13 +788,17 @@
     stopRelayWatch();
     setRelayUI('checking');
     resolveRelay();
-    relayTimer = setInterval(resolveRelay, 45000);
+    relayTimer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') resolveRelay();
+    }, 60000);
+    document.addEventListener('visibilitychange', onVisibilityChangeForRelay);
   }
 
   function stopRelayWatch() {
     if (relayTimer) clearInterval(relayTimer);
     relayTimer = null;
     relayBase = null;
+    document.removeEventListener('visibilitychange', onVisibilityChangeForRelay);
   }
 
   function getPlayerHref(item) {
@@ -1097,7 +1125,7 @@
 
     if (modalLayer1Key) modalLayer1Key.textContent = item.layer1Key;
     if (modalLayer2Key) modalLayer2Key.textContent = item.layer2Key;
-    if (modalPlayerAnchor) modalPlayerAnchor.href = item.playerUrl;
+    if (modalPlayerAnchor) modalPlayerAnchor.href = getPlayerHref(item);
     if (modalCloakAnchor) modalCloakAnchor.href = item.cloakUrl;
     const modalCloakSub = document.getElementById('modal-cloak-sub');
     if (modalCloakSub) {
