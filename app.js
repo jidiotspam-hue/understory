@@ -1,1358 +1,946 @@
-// understory — app.js (Zero-Knowledge Tsundere Edition)
-// It's not like I encrypted this whole vault just to protect your privacy, b-baka!
-// Decrypts encrypted vault payload into browser memory strictly using Web Crypto.
-// No raw URLs, keys, or metadata are ever stored unencrypted in this repository!
-
-(() => {
-  const PBKDF2_ITERATIONS = 250000;
-
-  let VIDEO_DATA = [];
-  let activeFilter = 'all';
-  let activeTypeFilter = 'all';
-  let activeActorFilter = 'all';
-  let activeGroupMode = 'type'; // 'type' | 'franchise' | 'none'
-  let searchQuery = '';
-  let selectedVideo = null;
-  let sortMode = 'default';
-  let favorites = [];
-
-  const STUDIO_NAMES_SET = new Set([
-    'cum swapping', 'stepdad', 'petite hd', "she's in my bed", 'moms teach sex',
-    "she's breeding material", 'stepsiblings caught', 'stepsisters', 'sharing sis',
-    'nubiles network', 'nubiles unscripted', 'school uniform', 'casual / loungewear',
-    'cosplay costume', 'challenge series', 'curated performer', 'understory curated',
-    'anime studio', '3d sfm / blender studio', 'sfm studio', 'paradehentai',
-    'thehentaidesire', 'animeanimph', 'dub4funhub', 'mosthentaifan', 'cumhub787',
-    'letsdoeit', 'greedyneko', 'mypovgirlfriend', 'yuunayunohana', 'peh-koi',
-    'manuel duartem', 'redmoa / sfm studio', '26region / sfm studio', 'h3dc',
-    'wraith931', 'trafficfactory', 'hentaivalley', 'hentaigames4u', 'my sweet apple',
-    'avazev'
-  ]);
-
-  function getVideoActors(item) {
-    if (!item) return [];
-    if (Array.isArray(item.models) && item.models.length) {
-      return item.models;
-    }
-    const actors = [];
-    const m = item.title && item.title.match(/\(feat\.?\s*([^)]+)\)/i);
-    if (m) {
-      m[1].split(/\s*(?:&|and|,)\s*/i).forEach((p) => {
-        const clean = p.trim();
-        if (clean && !STUDIO_NAMES_SET.has(clean.toLowerCase())) actors.push(clean);
-      });
-    }
-    if (Array.isArray(item.characters)) {
-      item.characters.forEach((c) => {
-        const clean = c.trim();
-        if (clean && !STUDIO_NAMES_SET.has(clean.toLowerCase()) && !clean.includes('(4K Master)')) {
-          actors.push(clean);
-        }
-      });
-    }
-    if (item.creator && !STUDIO_NAMES_SET.has(item.creator.toLowerCase()) && !item.creator.includes('(4K Master)') && !item.creator.includes('Studio')) {
-      actors.push(item.creator.trim());
-    }
-
-    const unique = [];
-    actors.forEach((a) => {
-      let norm = a.replace(/\s*\(YoRHa.*\)/, '');
-      if (!unique.some((u) => u.toLowerCase() === norm.toLowerCase())) {
-        unique.push(norm);
+'use strict'
+const sheet = $('#sheet'),
+  panel = $('#panel'),
+  screenDialog = $('#screen'),
+  results = $('#results'),
+  search = $('#search-input')
+const esc = escapeText
+let standby,
+  vault,
+  relay,
+  items = [],
+  view = [],
+  groups = [],
+  cursor = 0,
+  selected,
+  playing,
+  deadline,
+  tick,
+  toastTimer
+let mode = 'home',
+  query = '',
+  sort = 'default',
+  group = 'flat',
+  filters = {},
+  list = pref('layout') === 'list'
+let favorites = new Set(),
+  progress = new Map(),
+  resume = false,
+  thumbs = false
+const labels = {
+  actor: 'Performer',
+  creator: 'Creator',
+  franchise: 'Collection',
+  type: 'Type',
+  resolution: 'Resolution',
+  length: 'Duration',
+  tags: 'Tags',
+  characters: 'Characters',
+  poses: 'Poses',
+  outfit: 'Outfit',
+  setting: 'Setting',
+}
+const sorts = {
+  default: 'Curated order',
+  'top-picks': 'Top picks',
+  creator: 'Creator A–Z',
+  'title-asc': 'Title A–Z',
+  franchise: 'Collection A–Z',
+  duration: 'Longest first',
+}
+const grouping = {
+  flat: 'Flat grid',
+  type: 'By type',
+  franchise: 'By collection',
+  creator: 'By creator',
+}
+let options = {}
+function toast(text) {
+  const target = $('#toast')
+  clearTimeout(toastTimer)
+  if (sheet.open) sheet.append(target)
+  else document.body.append(target)
+  target.textContent = text
+  target.hidden = false
+  toastTimer = setTimeout(() => (target.hidden = true), 2100)
+}
+// Browsers do not allow cross-file workers on file: URLs. Only the static
+// double-click edition loads the same decoder on the document thread.
+function diskSession() {
+  let secret
+  function load(src) {
+    return new Promise((ok, fail) => {
+      const script = document.createElement('script')
+      script.src = src
+      script.onload = ok
+      script.onerror = fail
+      document.head.append(script)
+    })
+  }
+  return {
+    end() {
+      secret = null
+    },
+    async send({ pass, blob }) {
+      if (typeof decryptVault === 'undefined') await load('vault.js')
+      if (blob) return { info: await decryptVault(blob, secret) }
+      if (!window.ENCRYPTED_VAULT) await load('data.js')
+      secret = pass
+      return { items: await decryptVault(window.ENCRYPTED_VAULT, pass) }
+    },
+  }
+}
+function workerSession() {
+  if (onDisk) return diskSession()
+  const w = new Worker('vault.js'),
+    pending = new Map()
+  let seq = 0
+  function end() {
+    w.terminate()
+    for (const job of pending.values()) job.reject()
+    pending.clear()
+  }
+  let alive = true
+  w.onerror = () => {
+    alive = false
+    end()
+  }
+  w.onmessage = ({ data }) => {
+    const job = pending.get(data.id)
+    if (job) data.error ? job.reject() : job.resolve(data)
+    pending.delete(data.id)
+  }
+  return {
+    end,
+    send: (data) =>
+      new Promise((resolve, reject) => {
+        if (!alive) return reject()
+        const id = ++seq
+        pending.set(id, { resolve, reject })
+        w.postMessage({ ...data, id })
+      }),
+  }
+}
+const fold = (s) =>
+  String(s || '')
+    .normalize('NFKD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+function duration(s) {
+  if (/^\d+(:\d+){1,2}$/.test(s)) return s.split(':').reduce((n, v) => n * 60 + Number(v), 0)
+  if (/^\d+[hm]/.test(s))
+    return (
+      Number(s.match(/(\d+)h/)?.[1] || 0) * 3600 +
+      Number(s.match(/(\d+)m/)?.[1] || 0) * 60 +
+      Number(s.match(/(\d+)s/)?.[1] || 0)
+    )
+  return 0
+}
+const STUDIO_NAMES_SET = new Set()
+function getVideoActors(item) {
+  if (!item) return []
+  if (Array.isArray(item.models) && item.models.length) {
+    return item.models
+  }
+  const actors = []
+  const m = item.title && item.title.match(/\(feat\.?\s*([^)]+)\)/i)
+  if (m) {
+    m[1].split(/\s*(?:&|and|,)\s*/i).forEach((p) => {
+      const clean = p.trim()
+      if (clean && !STUDIO_NAMES_SET.has(clean.toLowerCase())) actors.push(clean)
+    })
+  }
+  if (Array.isArray(item.characters)) {
+    item.characters.forEach((c) => {
+      const clean = c.trim()
+      if (clean && !STUDIO_NAMES_SET.has(clean.toLowerCase()) && !clean.includes('(4K Master)')) {
+        actors.push(clean)
       }
-    });
+    })
+  }
+  if (
+    item.creator &&
+    !STUDIO_NAMES_SET.has(item.creator.toLowerCase()) &&
+    !item.creator.includes('(4K Master)') &&
+    !item.creator.includes('Studio')
+  ) {
+    actors.push(item.creator.trim())
+  }
 
-    if (unique.length === 0) {
-      if (item.id && item.id.startsWith('s')) {
-        unique.push('Nubiles Cast');
-      } else {
-        unique.push('Curated Performer');
-      }
+  const unique = []
+  actors.forEach((a) => {
+    let norm = a.replace(/\s*\(YoRHa.*\)/, '')
+    if (!unique.some((u) => u.toLowerCase() === norm.toLowerCase())) {
+      unique.push(norm)
     }
-    return unique;
-  }
-  try {
-    // Fine, I'll remember your favorite items, but don't expect me to look at them!
-    favorites = JSON.parse(localStorage.getItem('understory_favorites') || '[]');
-  } catch (e) {
-    favorites = [];
-  }
+  })
 
-  // Vault Gate Elements
-  const vaultLockedView = document.getElementById('vault-locked-view');
-  const vaultUnlockedView = document.getElementById('vault-unlocked-view');
-  const vaultPassInput = document.getElementById('vault-pass-input');
-  const vaultUnlockBtn = document.getElementById('vault-unlock-btn');
-  const vaultErr = document.getElementById('vault-err');
-  const lockVaultBtn = document.getElementById('lock-vault-btn');
-  const statusLine = document.getElementById('status-line');
-
-  // Controls Elements
-  const cardsContainer = document.getElementById('cards-container');
-  const searchInput = document.getElementById('search-input');
-  const clearSearchBtn = document.getElementById('clear-search');
-  const filterChips = document.querySelectorAll('#filter-bar .filter-chip');
-  const typeFilterChips = document.querySelectorAll('#type-filter-bar .filter-chip');
-  const modeButtons = document.querySelectorAll('.mode-btn');
-  const resultsCount = document.getElementById('results-count');
-  const sortSelect = document.getElementById('sort-select');
-  const sessionTimerEl = document.getElementById('session-timer');
-  const characterQuickBar = document.getElementById('character-quick-bar');
-
-  // Modal Elements
-  const shieldDialog = document.getElementById('shield-dialog');
-  const modalCloseBtn = document.getElementById('modal-close-btn');
-  const modalVideoTitle = document.getElementById('modal-video-title');
-  const modalFranchise = document.getElementById('modal-franchise');
-  const modalCharacters = document.getElementById('modal-characters');
-  const modalLayer1Key = document.getElementById('modal-layer1-key');
-  const modalLayer2Key = document.getElementById('modal-layer2-key');
-  const modalCopyCloakBtn = document.getElementById('modal-copy-cloak-btn');
-  const modalCloakAnchor = document.getElementById('modal-cloak-anchor');
-  const modalPlayerAnchor = document.getElementById('modal-player-anchor');
-
-  // Utility Elements
-  const toastEl = document.getElementById('toast');
-  const themeToggle = document.getElementById('theme-toggle');
-  const camouflageBtn = document.getElementById('camouflage-btn');
-  const decoyView = document.getElementById('decoy-view');
-  const decoyExitBtn = document.getElementById('decoy-exit-btn');
-  const copyLayer1Btn = document.getElementById('copy-layer1-btn');
-  const copyLayer2Btn = document.getElementById('copy-layer2-btn');
-  const copyAllCloakBtn = document.getElementById('copy-all-cloak');
-
-  // ── Session Auto-Lock Inactivity Timer ──
-  // Hmph! I'm automatically locking this after 15 minutes so nobody peeks over your shoulder!
-  let sessionRemaining = 900; // 15 minutes
-  let sessionInterval = null;
-  let lastActivityTimestamp = Date.now();
-
-  function updateTimerDisplay() {
-    if (!sessionTimerEl) return;
-    if (VIDEO_DATA.length === 0) {
-      sessionTimerEl.textContent = '⏱️ Locked';
-      return;
+  return unique
+}
+function indexLibrary(data) {
+  const facets = Object.fromEntries(Object.keys(labels).map((k) => [k, new Map()]))
+  items = data.map((v, i) => {
+    const seconds = duration(v.duration)
+    const res = v.resolution || ''
+    const resolution =
+      /4k/i.test(res) && /1080/.test(res)
+        ? ''
+        : /4k/i.test(res)
+          ? '4K'
+          : /^(\d{3,4}p)/i.exec(res)?.[1] || ''
+    const actor = getVideoActors(v)
+    const fields = {
+      actor,
+      creator: v.creator,
+      franchise: v.franchiseName || v.franchise,
+      type: v.typeName || v.type,
+      resolution,
+      length: !seconds
+        ? 'Unknown'
+        : seconds < 600
+          ? 'Under 10 min'
+          : seconds < 1800
+            ? '10–30 min'
+            : seconds < 3600
+              ? '30–60 min'
+              : '1 hour or more',
+      tags: [v.userTag, ...(v.badges || [])],
+      characters: v.characters,
+      poses: v.poses,
+      outfit: v.outfit,
+      setting: v.setting,
     }
-    const mins = Math.floor(sessionRemaining / 60);
-    const secs = sessionRemaining % 60;
-    sessionTimerEl.textContent = `⏱️ ${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-  }
-
-  function startSessionTimer() {
-    if (sessionInterval) clearInterval(sessionInterval);
-    sessionRemaining = 900;
-    updateTimerDisplay();
-    sessionInterval = setInterval(() => {
-      sessionRemaining--;
-      updateTimerDisplay();
-      if (sessionRemaining <= 0) {
-        clearInterval(sessionInterval);
-        sessionInterval = null;
-        lockVault();
-        showToast('Session timed out. Vault locked.');
-      }
-    }, 1000);
-  }
-
-  function stopSessionTimer() {
-    if (sessionInterval) {
-      clearInterval(sessionInterval);
-      sessionInterval = null;
+    for (const k in fields) {
+      const values = [...new Set([fields[k]].flat().filter(Boolean).map(String))]
+      fields[k] = values
+      for (const s of values) facets[k].set(s, (facets[k].get(s) || 0) + 1)
     }
-    updateTimerDisplay();
-  }
-
-  function onUserActivity() {
-    if (VIDEO_DATA.length === 0) return;
-    const now = Date.now();
-    if (now - lastActivityTimestamp > 1000) {
-      lastActivityTimestamp = now;
-      sessionRemaining = 900;
-      updateTimerDisplay();
-    }
-  }
-
-  ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll'].forEach((evt) => {
-    window.addEventListener(evt, onUserActivity, { passive: true });
-  });
-
-  // ── Web Crypto Decryption ──
-  const b64 = {
-    decode(str) {
-      str = str.replace(/-/g, '+').replace(/_/g, '/');
-      while (str.length % 4) str += '=';
-      const bin = atob(str);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return bytes;
-    }
-  };
-
-  function deriveKey(passphrase, salt) {
-    return crypto.subtle.importKey(
-      'raw',
-      new TextEncoder().encode(passphrase),
-      'PBKDF2',
-      false,
-      ['deriveKey']
-    ).then((baseKey) =>
-      crypto.subtle.deriveKey(
-        { name: 'PBKDF2', salt, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
-        baseKey,
-        { name: 'AES-GCM', length: 256 },
-        false,
-        ['decrypt']
-      )
-    );
-  }
-
-  async function decryptVault(cipherB64, passphrase) {
-    const bytes = b64.decode(cipherB64);
-    const salt = bytes.slice(1, 17);
-    const iv = bytes.slice(17, 29);
-    const cipherBytes = bytes.slice(29);
-    const key = await deriveKey(passphrase, salt);
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipherBytes);
-    return JSON.parse(new TextDecoder().decode(plain));
-  }
-
-  // ── Vault Unlock Handler ──
-  async function attemptUnlock(passphrase) {
-    if (!passphrase) return;
-    vaultErr.hidden = true;
-    vaultUnlockBtn.disabled = true;
-    vaultUnlockBtn.textContent = 'Decrypting...';
-
-    try {
-      const decrypted = await decryptVault(window.ENCRYPTED_VAULT, passphrase);
-      VIDEO_DATA = decrypted;
-      // When served through the phone relay (not GitHub Pages), keep navigation on the
-      // same origin so local-disk videos resolve to the relay's /media/ path.
-      if (location.protocol.startsWith('http') && !location.hostname.endsWith('github.io')) {
-        const ghPlayer = 'https://jidiotspam-hue.github.io/understory/player.html';
-        VIDEO_DATA.forEach((v) => {
-          if (v.playerUrl && v.playerUrl.startsWith(ghPlayer)) {
-            v.playerUrl = 'player.html' + v.playerUrl.slice(ghPlayer.length);
-          }
-        });
-      }
-      sessionStorage.setItem('understory_session_pass', passphrase);
-
-      vaultLockedView.hidden = true;
-      vaultUnlockedView.hidden = false;
-      statusLine.textContent = 'Decrypted in memory • Zero-knowledge protection';
-
-      const bannerKeysInfo = document.getElementById('banner-keys-info');
-      if (bannerKeysInfo && VIDEO_DATA.length > 0) {
-        bannerKeysInfo.innerHTML = `Outer: <code>${VIDEO_DATA[0].layer1Key}</code> ➔ Inner: <code>${VIDEO_DATA[0].layer2Key}</code>`;
-      }
-
-      // Clean hash if pass was passed in URL
-      if (location.hash.includes('pass=')) {
-        history.replaceState(null, '', location.pathname);
-      }
-
-      buildDynamicControls();
-      updateFilterCounts();
-      render();
-      startSessionTimer();
-      startRelayWatch();
-      showToast('Vault unlocked successfully');
-    } catch (err) {
-      vaultErr.hidden = false;
-      vaultPassInput.select();
-      showToast('Decryption failed: Incorrect passphrase');
-    } finally {
-      vaultUnlockBtn.disabled = false;
-      vaultUnlockBtn.textContent = 'Unlock';
-    }
-  }
-
-  function lockVault() {
-    VIDEO_DATA = [];
-    activeActorFilter = 'all';
-    sessionStorage.removeItem('understory_session_pass');
-    stopRelayWatch();
-    stopSessionTimer();
-    if (characterQuickBar) characterQuickBar.innerHTML = '';
-    const fb = document.getElementById('filter-bar');
-    if (fb) fb.innerHTML = '';
-    const tfb = document.getElementById('type-filter-bar');
-    if (tfb) tfb.innerHTML = '';
-    const as = document.getElementById('actor-filter-select');
-    if (as) as.innerHTML = '<option value="all">All Models &amp; Performers</option>';
-    const ac = document.getElementById('actor-chips-container');
-    if (ac) ac.innerHTML = '';
-    const ai = document.getElementById('actor-active-indicator');
-    if (ai) ai.hidden = true;
-    const clrAct = document.getElementById('clear-actor-btn');
-    if (clrAct) clrAct.hidden = true;
-    if (cardsContainer) cardsContainer.innerHTML = '';
-    vaultUnlockedView.hidden = true;
-    vaultLockedView.hidden = false;
-    vaultPassInput.value = '';
-    statusLine.textContent = 'A quiet, earthy archive. Built incognito-first.';
-    showToast('Vault locked and memory cleared');
-  }
-
-  const vaultUnlockForm = document.getElementById('vault-unlock-form');
-  if (vaultUnlockForm) {
-    vaultUnlockForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      attemptUnlock(vaultPassInput.value.trim());
-    });
-  }
-
-  vaultUnlockBtn.addEventListener('click', () => {
-    attemptUnlock(vaultPassInput.value.trim());
-  });
-
-  vaultPassInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') attemptUnlock(vaultPassInput.value.trim());
-  });
-
-  // Automatically attempt unlock when Touch ID autofills the field
-  vaultPassInput.addEventListener('change', () => {
-    const val = vaultPassInput.value.trim();
-    if (val.length > 0) attemptUnlock(val);
-  });
-
-  lockVaultBtn.addEventListener('click', lockVault);
-
-  const phoneRelayBtn = document.getElementById('phone-relay-btn');
-  if (phoneRelayBtn) {
-    phoneRelayBtn.addEventListener('click', () => {
-      if (relayBase) {
-        showToast('⚡ Relay Online: End-to-end encrypted 4K stream ready.', 3500);
-      } else if (onGithubPages) {
-        showToast('Relay offline: ' + (relayWhy || 'checking…') + '. Rechecking now.', 7000);
-        resolveRelay();
-      } else {
-        showToast('Connected directly to relay.', 3000);
-      }
-    });
-  }
-
-  // ── Toast Notification ──
-  let toastTimer = null;
-  function showToast(message, duration = 2400) {
-    if (toastTimer) clearTimeout(toastTimer);
-    toastEl.textContent = message;
-    toastEl.hidden = false;
-    toastEl.style.animation = 'none';
-    toastEl.offsetHeight; // trigger reflow
-    toastEl.style.animation = 'toastIn .28s cubic-bezier(.32, .72, 0, 1) both';
-
-    toastTimer = setTimeout(() => {
-      toastEl.hidden = true;
-    }, duration);
-  }
-
-  // ── Clipboard helper ──
-  async function copyToClipboard(text, successMsg) {
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      }
-      showToast(successMsg);
-      return true;
-    } catch (e) {
-      showToast('Failed to copy to clipboard');
-      return false;
-    }
-  }
-
-  // ── Dynamic Controls & Filter Counts (Zero-Leak) ──
-  function buildDynamicControls() {
-    const fb = document.getElementById('filter-bar');
-    const tfb = document.getElementById('type-filter-bar');
-
-    // 1. Build Franchise Filter Chips dynamically from VIDEO_DATA
-    if (fb) {
-      const seenF = new Map();
-      VIDEO_DATA.forEach((v) => {
-        if (v.franchise && !seenF.has(v.franchise)) {
-          seenF.set(v.franchise, v.franchiseName || v.franchise);
-        }
-      });
-      let fHtml = `
-        <button class="filter-chip ${activeFilter === 'all' ? 'active' : ''}" data-filter="all">All <span class="count" id="count-all">${VIDEO_DATA.length}</span></button>
-        <button class="filter-chip ${activeFilter === 'favorites' ? 'active' : ''}" data-filter="favorites" id="chip-favorites">⭐ Favorites <span class="count" id="count-favorites">${favorites.length}</span></button>
-      `;
-      seenF.forEach((fName, fKey) => {
-        const cnt = VIDEO_DATA.filter((v) => v.franchise === fKey).length;
-        fHtml += `<button class="filter-chip ${activeFilter === fKey ? 'active' : ''}" data-filter="${fKey}">${fName} <span class="count" id="count-${fKey}">${cnt}</span></button>`;
-      });
-      fb.innerHTML = fHtml;
-      fb.querySelectorAll('.filter-chip').forEach((chip) => {
-        chip.addEventListener('click', () => {
-          activeFilter = chip.getAttribute('data-filter');
-          updateFilterChipUI();
-          render();
-        });
-      });
-    }
-
-    // 2. Build Type Filter Chips dynamically from VIDEO_DATA
-    if (tfb) {
-      const seenT = new Map();
-      VIDEO_DATA.forEach((v) => {
-        if (v.type && !seenT.has(v.type)) {
-          seenT.set(v.type, v.typeName || v.type);
-        }
-      });
-      let tHtml = `<button class="filter-chip ${activeTypeFilter === 'all' ? 'active' : ''}" data-type="all">All Types <span class="count" id="type-count-all">${VIDEO_DATA.length}</span></button>`;
-      seenT.forEach((tName, tKey) => {
-        const cnt = VIDEO_DATA.filter((v) => v.type === tKey).length;
-        tHtml += `<button class="filter-chip ${activeTypeFilter === tKey ? 'active' : ''}" data-type="${tKey}">${tName} <span class="count" id="type-count-${tKey}">${cnt}</span></button>`;
-      });
-      tfb.innerHTML = tHtml;
-      tfb.querySelectorAll('.filter-chip').forEach((chip) => {
-        chip.addEventListener('click', () => {
-          activeTypeFilter = chip.getAttribute('data-type');
-          updateFilterChipUI();
-          render();
-        });
-      });
-    }
-
-    // 3. Build Quick-Jump Bar dynamically from top Creators & Poses in VIDEO_DATA
-    if (characterQuickBar) {
-      const creatorCounts = new Map();
-      const poseCounts = new Map();
-      VIDEO_DATA.forEach((v) => {
-        if (v.creator) creatorCounts.set(v.creator, (creatorCounts.get(v.creator) || 0) + 1);
-        (v.poses || []).forEach((p) => poseCounts.set(p, (poseCounts.get(p) || 0) + 1));
-      });
-      const topCreators = Array.from(creatorCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 7).map((e) => e[0]);
-      const topPoses = Array.from(poseCounts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 8).map((e) => e[0]);
-
-      let qHtml = `<span class="quick-label">🎨 Top Creators:</span>`;
-      topCreators.forEach((c) => {
-        qHtml += `<button class="quick-tag" data-tag="${c}">${c}</button>`;
-      });
-      qHtml += `<span class="quick-label" style="margin-left:6px;">💃 Poses &amp; Angles:</span>`;
-      topPoses.forEach((p) => {
-        const shortP = p.split(' / ')[0];
-        qHtml += `<button class="quick-tag" data-tag="${shortP}">${p}</button>`;
-      });
-      characterQuickBar.innerHTML = qHtml;
-      characterQuickBar.querySelectorAll('.quick-tag').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const tag = btn.getAttribute('data-tag');
-          if (searchQuery.toLowerCase() === tag.toLowerCase()) {
-            searchQuery = '';
-            searchInput.value = '';
-            clearSearchBtn.hidden = true;
-            btn.classList.remove('active');
-          } else {
-            searchQuery = tag;
-            searchInput.value = tag;
-            clearSearchBtn.hidden = false;
-            characterQuickBar.querySelectorAll('.quick-tag').forEach((b) => b.classList.toggle('active', b === btn));
-          }
-          render();
-        });
-      });
-    }
-
-    // 4. Build Model / Actor Filter Dropdown and Quick Chips dynamically from VIDEO_DATA
-    const actorSelect = document.getElementById('actor-filter-select');
-    const actorChipsCont = document.getElementById('actor-chips-container');
-    const clearActorBtn = document.getElementById('clear-actor-btn');
-
-    if (actorSelect || actorChipsCont) {
-      const actorCounts = new Map();
-      VIDEO_DATA.forEach((v) => {
-        const acts = getVideoActors(v);
-        acts.forEach((a) => {
-          actorCounts.set(a, (actorCounts.get(a) || 0) + 1);
-        });
-      });
-
-      if (actorSelect) {
-        let optHtml = `<option value="all">All Models &amp; Performers (${VIDEO_DATA.length})</option>`;
-        const sortedActors = Array.from(actorCounts.keys()).sort((a, b) => a.localeCompare(b));
-        sortedActors.forEach((act) => {
-          const cnt = actorCounts.get(act);
-          optHtml += `<option value="${act}">${act} (${cnt})</option>`;
-        });
-        actorSelect.innerHTML = optHtml;
-        actorSelect.value = activeActorFilter;
-        actorSelect.onchange = (e) => {
-          setActorFilter(e.target.value);
-        };
-      }
-
-      if (clearActorBtn) {
-        clearActorBtn.onclick = () => {
-          setActorFilter('all');
-        };
-      }
-
-      if (actorChipsCont) {
-        // Show top 16 performers with highest video count
-        const topPerformers = Array.from(actorCounts.entries())
-          .filter(([name]) => name !== 'Curated Performer')
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 16);
-
-        let chipHtml = `<button class="actor-chip ${activeActorFilter === 'all' ? 'active' : ''}" data-actor="all">All (${VIDEO_DATA.length})</button>`;
-        topPerformers.forEach(([act, cnt]) => {
-          chipHtml += `<button class="actor-chip ${activeActorFilter === act ? 'active' : ''}" data-actor="${act}"><span>👤</span> ${act} <span style="opacity:0.75;font-size:10px;">(${cnt})</span></button>`;
-        });
-        actorChipsCont.innerHTML = chipHtml;
-        actorChipsCont.querySelectorAll('.actor-chip').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            const act = btn.getAttribute('data-actor');
-            if (activeActorFilter === act && act !== 'all') {
-              setActorFilter('all');
-            } else {
-              setActorFilter(act);
-            }
-          });
-        });
-      }
-    }
-  }
-
-  function setActorFilter(actorName) {
-    activeActorFilter = actorName;
-    updateActorFilterUI();
-    render();
-    if (actorName !== 'all') {
-      showToast(`Filtered by actor: ${actorName} 👤`);
-    } else {
-      showToast('Cleared actor filter');
-    }
-  }
-
-  function updateActorFilterUI() {
-    const actorSelect = document.getElementById('actor-filter-select');
-    if (actorSelect) actorSelect.value = activeActorFilter;
-    const clearActorBtn = document.getElementById('clear-actor-btn');
-    if (clearActorBtn) clearActorBtn.hidden = (activeActorFilter === 'all');
-    const indicator = document.getElementById('actor-active-indicator');
-    if (indicator) {
-      if (activeActorFilter !== 'all') {
-        indicator.hidden = false;
-        indicator.textContent = `Filtered: ${activeActorFilter}`;
-      } else {
-        indicator.hidden = true;
-      }
-    }
-    const chips = document.querySelectorAll('#actor-chips-container .actor-chip');
-    chips.forEach((chip) => {
-      const act = chip.getAttribute('data-actor');
-      chip.classList.toggle('active', act.toLowerCase() === activeActorFilter.toLowerCase());
-    });
-  }
-
-  function updateFilterCounts() {
-    const countAll = document.getElementById('count-all');
-    if (countAll) countAll.textContent = VIDEO_DATA.length;
-    const favCountEl = document.getElementById('count-favorites');
-    if (favCountEl) favCountEl.textContent = favorites.length;
-    const typeCountAll = document.getElementById('type-count-all');
-    if (typeCountAll) typeCountAll.textContent = VIDEO_DATA.length;
-
-    const seenF = new Set(VIDEO_DATA.map((v) => v.franchise).filter(Boolean));
-    seenF.forEach((key) => {
-      const el = document.getElementById(`count-${key}`);
-      if (el) el.textContent = VIDEO_DATA.filter((v) => v.franchise === key).length;
-    });
-
-    const seenT = new Set(VIDEO_DATA.map((v) => v.type).filter(Boolean));
-    seenT.forEach((key) => {
-      const el = document.getElementById(`type-count-${key}`);
-      if (el) el.textContent = VIDEO_DATA.filter((v) => v.type === key).length;
-    });
-  }
-
-  // ── Favorites State Management ──
-  function toggleFavorite(id) {
-    const idx = favorites.indexOf(id);
-    const added = idx === -1;
-    if (added) {
-      favorites.push(id);
-    } else {
-      favorites.splice(idx, 1);
-    }
-    try {
-      localStorage.setItem('understory_favorites', JSON.stringify(favorites));
-    } catch (e) {}
-
-    updateFilterCounts();
-    if (activeFilter === 'favorites') {
-      render();
-    } else {
-      const btns = document.querySelectorAll(`.star-btn[data-fav-id="${id}"]`);
-      btns.forEach((btn) => {
-        btn.classList.toggle('starred', added);
-        btn.textContent = added ? '★' : '☆';
-        btn.title = added ? 'Remove from favorites' : 'Add to favorites';
-      });
-    }
-    showToast(added ? 'Added to favorites ⭐' : 'Removed from favorites');
-  }
-
-  // ── Filter & Search Logic with Sorting ──
-  function getFilteredVideos() {
-    const filtered = VIDEO_DATA.filter((v) => {
-      if (activeFilter === 'favorites') {
-        if (!favorites.includes(v.id)) return false;
-      } else if (activeFilter !== 'all' && v.franchise !== activeFilter) {
-        return false;
-      }
-
-      const matchesType =
-        activeTypeFilter === 'all' || v.type === activeTypeFilter;
-      if (!matchesType) return false;
-
-      // Filter by Actor / Model
-      if (activeActorFilter !== 'all') {
-        const actors = getVideoActors(v);
-        if (!actors.some((a) => a.toLowerCase() === activeActorFilter.toLowerCase())) {
-          return false;
-        }
-      }
-
-      if (!searchQuery) return true;
-
-      const words = searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
-      const searchable = [
+    const index = fold(
+      [
         v.title,
         v.fullTitle,
-        v.franchiseName,
-        v.typeName || '',
-        v.creator || '',
-        v.outfit || '',
-        v.setting || '',
-        v.duration || '',
-        v.stats || '',
-        v.description || '',
-        v.userTag,
-        ...(v.poses || []),
-        ...v.characters,
-        ...getVideoActors(v),
-        ...v.badges
-      ].join(' ').toLowerCase();
-
-      return words.every((w) => searchable.includes(w));
-    });
-
-    const list = [...filtered];
-    if (sortMode === 'top-picks') {
-      list.sort((a, b) => {
-        const aFav = favorites.includes(a.id) ? 1 : 0;
-        const bFav = favorites.includes(b.id) ? 1 : 0;
-        if (aFav !== bFav) return bFav - aFav;
-        const aTop = (a.userTag.includes('Top') || a.badges.some((bg) => bg.includes('Top') || bg.includes('4K'))) ? 1 : 0;
-        const bTop = (b.userTag.includes('Top') || b.badges.some((bg) => bg.includes('Top') || bg.includes('4K'))) ? 1 : 0;
-        if (aTop !== bTop) return bTop - aTop;
-        return 0;
-      });
-    } else if (sortMode === 'creator') {
-      list.sort((a, b) => (a.creator || '').localeCompare(b.creator || '') || ((a.seriesOrder || 9999) - (b.seriesOrder || 9999)) || a.title.localeCompare(b.title));
-    } else if (sortMode === 'title-asc') {
-      list.sort((a, b) => a.title.localeCompare(b.title));
-    } else if (sortMode === 'franchise') {
-      list.sort((a, b) => a.franchiseName.localeCompare(b.franchiseName) || ((a.seriesOrder || 9999) - (b.seriesOrder || 9999)) || a.title.localeCompare(b.title));
+        v.description,
+        v.stats,
+        v.duration,
+        res,
+        v.type,
+        v.franchise,
+        ...Object.values(fields).flat(),
+      ].join(' '),
+    )
+    const seed = Array.from(v.id).reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 17)
+    return {
+      ...v,
+      i,
+      fields,
+      index,
+      seconds,
+      seed,
+      resolution,
+      local: v.directUrl?.startsWith('file:'),
+      top: /top|4k/i.test(fields.tags.join(' ')),
     }
-
-    return list;
-  }
-
-  // ── Phone Relay Auto-Discovery ──
-  // relay.json holds the relay's current tunnel URL, encrypted with the vault
-  // passphrase. After unlock we decrypt it, ping it, and (if alive) send
-  // local-disk titles to the player on the relay's own origin.
-  const RELAY_RAW = 'https://raw.githubusercontent.com/jidiotspam-hue/understory/main/relay.json';
-  let relayBase = null;
-  let relayTimer = null;
-  let relayWhy = '';
-  const onGithubPages = location.hostname.endsWith('github.io');
-
-  function setRelayUI(state) {
-    const btn = document.getElementById('phone-relay-btn');
-    if (!btn) return;
-    const labels = { online: '📱 Relay: Online', offline: '📱 Relay: Offline', checking: '📱 Relay: …' };
-    btn.textContent = labels[state] || labels.offline;
-    btn.classList.toggle('act-strong', state === 'online');
-  }
-
-  async function fetchRelayBlob() {
-    // 1. Try GitHub Contents API first (real-time commit state, bypasses 5-10m Fastly/CDN caches)
+  })
+  options = Object.fromEntries(
+    Object.entries(facets).map(([k, m]) => [
+      k,
+      Object.fromEntries([...m].sort(([a], [b]) => a.localeCompare(b))),
+    ]),
+  )
+}
+function activity() {
+  if (!vault || !items.length) return
+  if (Date.now() > deadline && !playingNow()) return lock()
+  deadline = Date.now() + 900000
+}
+function playingNow() {
+  return playing?.active && !document.hidden
+}
+function timer() {
+  if (playingNow()) deadline = Date.now() + 900000
+  if (Date.now() >= deadline) return lock()
+  if ($('#remaining')) $('#remaining').textContent = clock(Math.ceil((deadline - Date.now()) / 1000))
+}
+for (const ev of ['pointerdown', 'keydown', 'scroll', 'touchmove', 'pointermove'])
+  addEventListener(ev, activity, { passive: true })
+document.addEventListener('visibilitychange', () => {
+  if (items.length) timer()
+  if (document.hidden && items.length && pref('autodisguise') === 'true' && !playing) disguise()
+})
+window.addEventListener('pagehide', () => {
+  if (vault) lock()
+})
+async function unlock(pass) {
+  if (vault || !pass) return
+  $('#error').textContent = ''
+  $('#unlock').disabled = true
+  $('#unlock').textContent = 'Opening…'
+  let session
+  try {
+    vault = session = standby || workerSession()
+    standby = null
+    const data = await session.send({ pass })
+    if (vault !== session) return
+    for (const v of data.items)
+      if (!v.models?.length && /studio|network/i.test(v.creator))
+        STUDIO_NAMES_SET.add(v.creator.toLowerCase())
+    indexLibrary(data.items)
     try {
-      const apiRes = await fetch('https://api.github.com/repos/jidiotspam-hue/understory/contents/relay.json', { cache: 'no-store' });
-      if (apiRes.ok) {
-        const apiData = await apiRes.json();
-        if (apiData && apiData.content) {
-          const rawText = atob(apiData.content.replace(/\s/g, ''));
-          const json = JSON.parse(rawText);
-          if (json && json.relay) return json.relay;
-        }
+      favorites = new Set(JSON.parse(pref('favorites', '[]')))
+    } catch {}
+    $('#vault-pass-input').value = ''
+    $('#entry').hidden = true
+    $('#library').hidden = false
+    deadline = Date.now() + 900000
+    tick = setInterval(timer, 1000)
+    navigate('home')
+    relay = new Relay(session.send, updateRelay)
+    relay.check()
+  } catch {
+    if (session === vault || !session) {
+      lock()
+      $('#error').textContent = 'Couldn’t open the vault. Check your passphrase.'
+      $('#vault-pass-input').focus()
+    }
+  } finally {
+    $('#unlock').disabled = false
+    $('#unlock').innerHTML = 'Unlock ' + icon('arrow')
+  }
+}
+function lock() {
+  clearInterval(tick)
+  closePlayer()
+  closeSheet()
+  relay?.stop()
+  relay = null
+  standby?.end()
+  standby = null
+  vault?.end()
+  vault = null
+  scenery.disconnect()
+  images.disconnect()
+  items = []
+  view = []
+  groups = []
+  options = {}
+  filters = {}
+  favorites.clear()
+  progress.clear()
+  STUDIO_NAMES_SET.clear()
+  painting.clear()
+  selected = null
+  resume = thumbs = false
+  query = search.value = ''
+  sort = 'default'
+  group = 'flat'
+  for (const el of [results, $('#chips'), $('#total'), $('#heading'), $('#toast')]) el.replaceChildren()
+  $('#toast').hidden = true
+  $('#library').hidden = true
+  $('#entry').hidden = false
+  $('#vault-pass-input').value = ''
+  window.scrollTo(0, 0)
+}
+function navigate(next, reset = true) {
+  closeSheet()
+  mode = next
+  if (reset) {
+    filters = {}
+    query = search.value = ''
+  }
+  document
+    .querySelectorAll('[data-nav]')
+    .forEach((el) => el.setAttribute('aria-current', el.dataset.nav === mode ? 'page' : 'false'))
+  $('.search-box').hidden = mode !== 'search'
+  if (mode === 'search') search.focus({ preventScroll: true })
+  render()
+  window.scrollTo(0, 0)
+}
+function rank(a, b) {
+  const title = () => a.title.localeCompare(b.title)
+  if (sort === 'duration') return b.seconds - a.seconds
+  if (sort === 'title-asc') return title()
+  if (sort === 'top-picks')
+    return Number(favorites.has(b.id)) - Number(favorites.has(a.id)) || Number(b.top) - Number(a.top)
+  const key = sort === 'creator' ? 'creator' : 'franchiseName'
+  return (
+    (a[key] || '').localeCompare(b[key] || '') ||
+    (a.seriesOrder || 9999) - (b.seriesOrder || 9999) ||
+    title()
+  )
+}
+function filtered() {
+  const words = fold(query).split(' ').filter(Boolean),
+    active = Object.entries(filters)
+  let rows = items.filter(
+    (v) =>
+      (mode !== 'favorites' || favorites.has(v.id)) &&
+      words.every((w) => v.index.includes(w)) &&
+      active.every(([k, val]) => v.fields[k].includes(val)),
+  )
+  if (sort !== 'default') rows.sort(rank)
+  return rows
+}
+const images = new IntersectionObserver(
+  (entries) => {
+    for (const { target: img, isIntersecting } of entries)
+      if (isIntersecting && img.isConnected && relay?.base && thumbs) {
+        images.unobserve(img)
+        const v = items[+img.closest('.card').dataset.id]
+        if (v?.local) img.src = relay.base + 'thumb/' + fileName(v)
       }
-    } catch (e) { /* fallback to CDN paths */ }
-
-    const bust = `?t=${Date.now()}`;
-    for (const url of [RELAY_RAW + bust, 'relay.json' + bust]) {
+  },
+  { rootMargin: '50px' },
+)
+function observeCards(container) {
+  for (const c of container.querySelectorAll('canvas')) scenery.observe(c)
+  for (const img of container.querySelectorAll('img')) images.observe(img)
+}
+results.addEventListener(
+  'error',
+  (e) => {
+    if (e.target.tagName === 'IMG') e.target.remove()
+  },
+  true,
+)
+function card(v) {
+  const pct = progress.get(v.i)?.percent || 0
+  const detail = [v.resolution, v.creator || v.franchiseName].filter(Boolean).map(esc).join(' · ')
+  return `<article class="card" data-id="${v.i}">
+    <button class="cover" data-do="play" aria-label="Play ${esc(v.title)}">
+    <canvas aria-hidden="true" data-seed="${v.seed}"></canvas>
+    ${v.local && thumbs ? '<img alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" width="464" height="261">' : ''}
+    ${icon('play')}${v.seconds ? '<span class="duration">' + clock(v.seconds) + '</span>' : ''}
+    <span class="progress" style="width:${pct}%"></span></button>
+    <button class="fav" data-do="favorite" aria-label="Favorite" aria-pressed="${favorites.has(v.id)}">${icon('heart')}</button>
+    <div class="card-copy"><div class="card-text"><button data-do="play" class="caption"><strong>${esc(v.title)}</strong><small>${detail}</small></button>
+    <button class="details" data-do="details" aria-label="Details">${icon('more')}</button></div>
+    <div class="card-tags">${(v.badges || []).map((tag, index) =>
+      `<button type="button" data-badge="${index}">${esc(tag)}</button>`
+    ).join('')}</div></div></article>`
+}
+function render() {
+  if (!items.length) return
+  scenery.disconnect()
+  images.disconnect()
+  results.replaceChildren()
+  $('#heading').textContent = {
+    home: 'Library',
+    browse: 'Browse',
+    favorites: 'Favorites',
+    search: 'Search',
+  }[mode]
+  $('[data-do=layout]').innerHTML = icon(list ? 'grid' : 'list')
+  const modes = $('#browse-groups')
+  modes.hidden = mode !== 'browse'
+  modes.innerHTML = Object.entries({
+    flat: 'All videos',
+    franchise: 'Collections',
+    creator: 'Creators',
+    type: 'Types',
+  })
+    .map(
+      ([id, name]) =>
+        '<button data-group="' + id + '" aria-pressed="' + (group === id) + '">' + name + '</button>',
+    )
+    .join('')
+  view = filtered()
+  $('#total').textContent = view.length
+  $('#chips').innerHTML =
+    Object.entries(filters)
+      .map(([k, val]) => `<button data-remove="${k}">${esc(val)} ${icon('close')}</button>`)
+      .join('') + (Object.keys(filters).length ? '<button data-do="clear">Clear all</button>' : '')
+  groups = []
+  const add = (title, rows, link) => {
+    if (rows.length) groups.push({ title, rows, link, start: 0 })
+  }
+  if (mode === 'home') {
+    const recent = [...progress.keys()].reverse().map((i) => items[i])
+    if (resume) add('Continue watching', recent.slice(0, 4))
+    const saved = view.filter((v) => favorites.has(v.id))
+    if (saved.length) add('Favorites', saved.slice(0, innerWidth <= 650 ? 2 : 4), 'favorites')
+    add('All videos', view, 'browse')
+  } else if (group !== 'flat') {
+    const by = new Map()
+    for (const v of view) {
+      const key = v.fields[group][0] || 'Other'
+      if (!by.has(key)) by.set(key, [])
+      by.get(key).push(v)
+    }
+    for (const [title, rows] of by) add(title, rows)
+    view = groups.flatMap((g) => g.rows)
+  } else add('', view)
+  if (!view.length)
+    results.innerHTML =
+      '<div class="empty"><h2>' +
+      (mode === 'favorites' && !favorites.size ? 'No favorites yet' : 'No matches') +
+      '</h2>' +
+      (mode === 'favorites' && !favorites.size
+        ? 'Tap the heart on a video to save it here.'
+        : 'Try fewer filters or a shorter search.') +
+      '<br><button class="primary" data-do="reset">Browse all</button></div>'
+  cursor = 0
+  appendMore()
+}
+function appendMore() {
+  let count = innerWidth > 1200 ? 24 : 16
+  const fragment = document.createDocumentFragment()
+  while (count > 0 && cursor < groups.length) {
+    const g = groups[cursor]
+    if (!g.el) {
+      if (g.title) {
+        const h = document.createElement('div')
+        h.className = 'section-head'
+        h.hidden = g.link === 'browse' && groups.length === 1
+        h.innerHTML =
+          '<h2>' +
+          esc(g.title) +
+          (mode === 'home' ? '' : '<small>' + g.rows.length + '</small>') +
+          '</h2>' +
+          (g.link ? '<button data-nav="' + g.link + '">See all ' + icon('arrow') + '</button>' : '')
+        fragment.append(h)
+      }
+      g.el = document.createElement('div')
+      g.el.className = 'grid' + (list ? ' rows' : '')
+      fragment.append(g.el)
+    }
+    const batch = g.rows.slice(g.start, g.start + count)
+    const t = document.createElement('template')
+    t.innerHTML = batch.map(card).join('')
+    observeCards(t.content)
+    g.el.append(t.content)
+    g.start += batch.length
+    count -= batch.length
+    if (g.start === g.rows.length) cursor++
+  }
+  results.append(fragment)
+}
+new IntersectionObserver(
+  (entries) => {
+    if (entries[0].isIntersecting) appendMore()
+  },
+  { rootMargin: '500px' },
+).observe($('#more'))
+function toggleFavorite(v) {
+  const on = !favorites.has(v.id)
+  if (on) favorites.add(v.id)
+  else favorites.delete(v.id)
+  if (!save('favorites', JSON.stringify([...favorites]))) toast('Saved for this visit only')
+  for (const btn of results.querySelectorAll('[data-id="' + v.i + '"] .fav'))
+    btn.setAttribute('aria-pressed', on)
+  if (mode === 'favorites' || sort === 'top-picks') {
+    const top = scrollY,
+      count = results.querySelectorAll('.card').length
+    render()
+    while (cursor < groups.length && results.querySelectorAll('.card').length < count) appendMore()
+    window.scrollTo(0, top)
+  } else if (mode === 'home') {
+    const selected = view.filter((x) => favorites.has(x.id)).slice(0, innerWidth <= 650 ? 2 : 4)
+    let block = results.querySelector('[data-nav=favorites]')?.parentElement
+    if (block) {
+      const old = block.nextElementSibling
+      for (const c of old.querySelectorAll('canvas')) scenery.unobserve(c)
+      for (const img of old.querySelectorAll('img')) images.unobserve(img)
+      old.remove()
+      block.remove()
+    }
+    if (!selected.length && !progress.size)
+      results.querySelector('[data-nav=browse]').parentElement.hidden = true
+    if (selected.length) {
+      let all = results.querySelector('[data-nav=browse]').parentElement
+      all.hidden = false
+      all.insertAdjacentHTML(
+        'beforebegin',
+        '<div class="section-head"><h2>Favorites</h2><button data-nav="favorites">See all ' +
+          icon('arrow') +
+          '</button></div><div class="grid' +
+          (list ? ' rows' : '') +
+          '">' +
+          selected.map(card).join('') +
+          '</div>',
+      )
+      observeCards(all.previousElementSibling)
+    }
+  }
+}
+function openSheet(title, html) {
+  $('.sheet-head h2').textContent = title
+  panel.innerHTML = html
+  if (!sheet.open) sheet.showModal()
+  sheet.scrollTop = 0
+}
+function closeSheet() {
+  if (sheet.open) sheet.close()
+  $('#toast').hidden = true
+  $('.sheet-head h2').textContent = ''
+  panel.replaceChildren()
+  selected = null
+}
+function select(name, label, values, value) {
+  return `<label class="row">${label}<select name="${name}">${Object.entries(values)
+    .map(
+      ([k, text]) => `<option value="${esc(k)}" ${value === k ? 'selected' : ''}>${esc(text)}</option>`,
+    )
+    .join('')}</select></label>`
+}
+function filterPanel() {
+  const rows = Object.entries(labels)
+    .map(([k, label]) =>
+      select(
+        k,
+        label,
+        {
+          '': 'Any',
+          ...Object.fromEntries(Object.entries(options[k]).map(([s, n]) => [s, s + ' (' + n + ')'])),
+        },
+        filters[k],
+      ),
+    )
+    .join('')
+  openSheet(
+    'Filters & display',
+    '<div id="filters">' +
+      select('sort', 'Sort', sorts, sort) +
+      select('group', 'Group', grouping, group) +
+      rows +
+      '<div class="actions sticky"><button data-do="clear">Reset</button><button class="primary" data-do="close" id="apply">Show ' +
+      view.length +
+      '</button></div></div>',
+  )
+}
+function details(v) {
+  selected = v
+  const metadata = Object.entries(labels)
+    .filter(([k]) => k !== 'length' && v.fields[k].length)
+    .map(
+      ([k, label]) =>
+        '<div class="meta-row"><span>' +
+        label +
+        '</span><div class="actions">' +
+        v.fields[k]
+          .map((s, i) => `<button data-tag="${k}" data-num="${i}">${esc(s)}</button>`)
+          .join('') +
+        '</div></div>',
+    )
+    .join('')
+  openSheet(
+    'Details',
+    `<h2>${esc(v.title)}</h2><p>${esc([v.duration, v.resolution, v.stats].filter(Boolean).join(' · '))}</p>
+  <div class="actions"><button class="primary" data-do="play">${icon('play')}Play</button><button data-do="favorite">${favorites.has(v.id) ? 'Remove favorite' : 'Favorite'}</button></div>
+  <p>${esc(v.description)}</p>${metadata}<details><summary>Links & access</summary>${keyActions()}
+  <div class="actions"><button data-do="copyLink">Copy cloaked link</button><button data-do="copyPlayer">Copy player link</button>
+  ${/^https?:/.test(v.cloakUrl) ? '<a href="' + esc(v.cloakUrl) + '" rel="noopener noreferrer" target="_blank">Open cloak</a>' : ''}</div></details>`,
+  )
+}
+function keyActions() {
+  return '<div class="actions"><button data-do="reveal">Reveal keys</button><button data-do="outer">Copy outer</button><button data-do="inner">Copy inner</button></div><p id="keys" hidden></p>'
+}
+function toggle(name, label, on) {
+  return (
+    '<label class="row">' +
+    label +
+    '<input type="checkbox" name="' +
+    name +
+    '" ' +
+    (on ? 'checked' : '') +
+    '></label>'
+  )
+}
+function settings() {
+  openSheet(
+    'Settings',
+    `<h3>Privacy</h3><div class="row">Auto-lock in <span id="remaining"></span></div>
+  ${toggle('auto', 'Disguise when hidden', pref('autodisguise') === 'true')}
+  ${toggle('resume', 'Resume until locked', resume)}
+  ${toggle('thumbs', 'Private Mac thumbnails', thumbs)}
+  ${toggle('light', 'Light appearance', document.documentElement.dataset.theme === 'light')}
+  <div class="actions"><button data-do="disguise">Disguise</button><button data-do="lock">Lock vault</button></div>
+  <h3>Mac relay</h3><p id="connection"></p><div class="actions"><button data-do="retry">Reconnect</button><button data-do="test">Test 1 MiB</button></div>
+  <details><summary>Private connection</summary><p>Use a trusted HTTPS relay address including its private path. Only kept until lock.</p><input type="password" id="base" placeholder="HTTPS relay URL" autocomplete="off"><div class="actions"><button data-do="manual">Connect</button><button data-do="discover">Automatic</button></div></details>
+  <details><summary>Archive administration</summary>${keyActions()}<div class="actions"><button data-do="batch">Copy ${view.length} cloaked links</button></div></details>`,
+  )
+  timer()
+  updateRelay()
+}
+function updateRelay() {
+  if (!relay) return
+  if ($('#connection')) {
+    $('#connection').textContent = [
+      relay.reason,
+      relay.base ? relay.latency + ' ms ping' : '',
+      relay.testing ? 'Testing…' : relay.rate,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    $('[data-do=test]').disabled = !relay.base || relay.testing
+  }
+  if (thumbs && relay.base)
+    for (const img of results.querySelectorAll('img:not([src])')) {
+      images.unobserve(img)
+      images.observe(img)
+    }
+  if (playing && relay.base !== playing.base && relay.base) {
+    playing.base = relay.base
+    send({ type: 'relay', base: relay.base })
+  }
+}
+function send(data) {
+  playing?.frame.contentWindow?.postMessage(data, targetOrigin)
+}
+function play(v) {
+  closeSheet()
+  if (playing) closePlayer()
+  const frame = document.createElement('iframe')
+  const top = window.scrollY
+  frame.title = 'Video player'
+  frame.allow = 'autoplay; fullscreen; picture-in-picture'
+  frame.src = 'player.html?v=studio-1'
+  playing = { frame, v, top, base: relay?.base, active: false }
+  screenDialog.append(frame)
+  screenDialog.showModal()
+  frame.focus()
+}
+function closePlayer() {
+  if (!playing) return
+  const { top, v } = playing
+  playing.frame.remove()
+  playing = null
+  screenDialog.close()
+  if (resume && mode === 'home') {
+    const already = results.querySelectorAll('.card').length
+    render()
+    while (cursor < groups.length && results.querySelectorAll('.card').length < already) appendMore()
+  } else
+    for (const el of results.querySelectorAll('[data-id="' + v.i + '"] .progress'))
+      el.style.width = (progress.get(v.i)?.percent || 0) + '%'
+  window.scrollTo(0, top)
+}
+window.addEventListener('message', ({ origin, source, data }) => {
+  if (!playing || origin !== location.origin || source !== playing.frame.contentWindow) return
+  const { v } = playing
+  if (data.type === 'ready' && v) {
+    send({
+      type: 'open',
+      payload: v.playerUrl.split('#v=')[1],
+      title: v.title,
+      base: relay.base,
+      position: progress.get(v.i)?.time || 0,
+      queue: view.length > 1,
+    })
+    if (v.local && !relay.base) relay.check(true)
+  } else if (data.type === 'playing') playing.active = data.active
+  else if (data.type === 'refresh') relay.check(true)
+  else if (data.type === 'close') closePlayer()
+  else if (data.type === 'lock') lock()
+  else if (data.type === 'activity') activity()
+  else if (data.type === 'next' && view.length && [-1, 1].includes(data.step))
+    play(view[(view.indexOf(v) + data.step + view.length) % view.length])
+  else if (data.type === 'progress' && resume) {
+    progress.delete(v.i)
+    if (data.time > 3 && data.duration - data.time > 5)
+      progress.set(v.i, { time: data.time, percent: (100 * data.time) / data.duration })
+  }
+})
+function disguise() {
+  closeSheet()
+  mask(true)
+}
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('button')
+  if (e.target === sheet) return closeSheet()
+  if (!b || b.disabled) return
+  const d = b.dataset
+  if (d.nav) return navigate(d.nav)
+  if (d.group) {
+    group = d.group
+    render()
+    window.scrollTo(0, 0)
+    return
+  }
+  if (d.remove) {
+    delete filters[d.remove]
+    render()
+    return
+  }
+  if (d.badge !== undefined) {
+    const row = items[Number(b.closest('.card').dataset.id)]
+    filters.tags = row.badges[Number(d.badge)]
+    navigate('browse', false)
+    return
+  }
+  if (d.tag) {
+    filters[d.tag] = selected.fields[d.tag][d.num]
+    navigate('browse', false)
+    return
+  }
+  const v = selected || items[+b.closest('.card')?.dataset.id] || items[0]
+  switch (d.do) {
+    case 'close':
+      closeSheet()
+      break
+    case 'lock':
+      lock()
+      break
+    case 'disguise':
+      disguise()
+      break
+    case 'restore':
+      mask(false)
+      break
+    case 'settings':
+      settings()
+      break
+    case 'layout':
+      list = !list
+      save('layout', list ? 'list' : 'grid')
+      render()
+      break
+    case 'filters':
+      filterPanel()
+      break
+    case 'reset':
+      navigate('browse')
+      break
+    case 'clear':
+      filters = {}
+      sort = 'default'
+      group = 'flat'
+      render()
+      if (sheet.open) filterPanel()
+      break
+    case 'favorite':
+      toggleFavorite(v)
+      if (selected) details(v)
+      break
+    case 'details':
+      details(v)
+      break
+    case 'play':
+      play(v)
+      break
+    case 'reveal': {
+      const keys = $('#keys')
+      keys.hidden = !keys.hidden
+      keys.textContent = keys.hidden ? '' : 'Outer · ' + v.layer1Key + '   Inner · ' + v.layer2Key
+      b.textContent = keys.hidden ? 'Reveal keys' : 'Conceal keys'
+      break
+    }
+    case 'outer':
+    case 'inner':
+    case 'copyLink':
+    case 'copyPlayer':
+    case 'batch': {
+      const value =
+        d.do === 'batch'
+          ? view.map((x) => '# ' + x.title + ' (' + x.franchiseName + ')\n' + x.cloakUrl).join('\n\n')
+          : { outer: v.layer1Key, inner: v.layer2Key, copyLink: v.cloakUrl, copyPlayer: v.playerUrl }[
+              d.do
+            ]
       try {
-        const r = await fetch(url, { cache: 'no-store' });
-        if (r.ok) return (await r.json()).relay;
-      } catch (e) { /* try next source */ }
-    }
-    return null;
-  }
-
-  function probeGifAlive(gifUrl, timeoutMs) {
-    return new Promise((resolve) => {
-      const img = new Image();
-      let settled = false;
-      const done = (ok) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        img.onload = null;
-        img.onerror = null;
-        img.src = '';
-        resolve(ok);
-      };
-      const timer = setTimeout(() => done(false), timeoutMs);
-      img.onload = () => done(true);
-      img.onerror = () => done(false);
-      img.src = gifUrl + '?t=' + Date.now();
-    });
-  }
-
-  async function resolveRelay() {
-    if (!onGithubPages || VIDEO_DATA.length === 0) return;
-    const pass = sessionStorage.getItem('understory_session_pass');
-    if (!pass) return;
-    const before = relayBase;
-    let next = null;
-    relayWhy = 'could not load relay.json';
-    try {
-      const blob = await fetchRelayBlob();
-      if (blob) {
-        relayWhy = 'relay.json unreadable (wrong passphrase?)';
-        const info = await decryptVault(blob, pass);
-        relayWhy = 'Mac relay is marked offline';
-        if (info && info.url) {
-          relayWhy = 'cannot reach ' + new URL(info.url).hostname + ' (blocked by network/extension, or tunnel down)';
-          const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-            ? AbortSignal.timeout(10000)
-            : undefined;
-          let alive = false;
-          try {
-            const res = await fetch(info.url + 'ping', { cache: 'no-store', signal });
-            if (res.ok) alive = true;
-          } catch (err1) {
-            // Do not use no-cors fetch (it resolves true on Cloudflare 502/530 error pages);
-            // verify HTTP 200 image bytes strictly via ping.gif instead.
-            alive = await probeGifAlive(info.url + 'ping.gif', 8000);
-          }
-          if (alive) { next = info.url; relayWhy = ''; }
-        }
+        await navigator.clipboard.writeText(value)
+        toast('Copied')
+      } catch {
+        toast('Clipboard unavailable')
       }
-    } catch (e) { next = null; }
-    try { localStorage.removeItem('understory_cached_lan'); } catch (e) {}
-    relayBase = next;
-    setRelayUI(next ? 'online' : 'offline');
-    if (before !== next && VIDEO_DATA.length) {
-      render();
-      if (shieldDialog && shieldDialog.open && selectedVideo && modalPlayerAnchor) {
-        modalPlayerAnchor.href = getPlayerHref(selectedVideo);
-      }
-      showToast(next ? 'Phone relay connected — disk videos will play' : 'Phone relay offline');
+      break
+    }
+    case 'test':
+      relay.test(items.find((x) => x.local))
+      break
+    case 'retry':
+      relay.check(true)
+      break
+    case 'manual':
+    case 'discover': {
+      const base = validBase($('#base').value)
+      if (!base && d.do === 'manual') return toast('Enter a trusted HTTPS address')
+      relay.stop()
+      relay = new Relay(vault.send, updateRelay)
+      if (d.do === 'manual') relay.manual = base
+      $('#base').value = ''
+      relay.check(true)
+      break
     }
   }
-
-  function onVisibilityChangeForRelay() {
-    if (document.visibilityState === 'visible' && onGithubPages && VIDEO_DATA.length > 0) {
-      resolveRelay();
+})
+panel.addEventListener('change', ({ target: t }) => {
+  const k = t.name
+  if (t.closest('#filters')) {
+    if (k === 'sort') sort = t.value
+    else if (k === 'group') group = t.value
+    else if (t.value) filters[k] = t.value
+    else delete filters[k]
+    if (mode === 'home') {
+      mode = 'browse'
+      document
+        .querySelectorAll('[data-nav]')
+        .forEach((el) => el.setAttribute('aria-current', el.dataset.nav === mode ? 'page' : 'false'))
     }
+    render()
+    $('#apply').textContent = 'Show ' + view.length
+    window.scrollTo(0, 0)
+  } else if (k === 'light') {
+    theme(t.checked)
+    save('theme', t.checked ? 'light' : 'dark')
+  } else if (k === 'auto') save('autodisguise', t.checked)
+  else if (k === 'resume') {
+    resume = t.checked
+    if (!resume) progress.clear()
+    render()
+  } else if (k === 'thumbs') {
+    thumbs = t.checked
+    render()
   }
-
-  function startRelayWatch() {
-    if (!onGithubPages) return;
-    stopRelayWatch();
-    setRelayUI('checking');
-    resolveRelay();
-    relayTimer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') resolveRelay();
-    }, 60000);
-    document.addEventListener('visibilitychange', onVisibilityChangeForRelay);
+})
+sheet.oncancel = (e) => {
+  e.preventDefault()
+  closeSheet()
+}
+screenDialog.oncancel = (e) => {
+  e.preventDefault()
+  send({ type: 'disguise' })
+}
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !sheet.open && !playing) {
+    e.preventDefault()
+    mask($('#notes').hidden)
   }
-
-  function stopRelayWatch() {
-    if (relayTimer) clearInterval(relayTimer);
-    relayTimer = null;
-    relayBase = null;
-    document.removeEventListener('visibilitychange', onVisibilityChangeForRelay);
+  if (
+    e.key === '/' &&
+    items.length &&
+    !sheet.open &&
+    !playing &&
+    $('#notes').hidden &&
+    e.target !== search
+  ) {
+    e.preventDefault()
+    navigate('search')
   }
-
-  function getPlayerHref(item) {
-    if (relayBase && item.directUrl && item.directUrl.startsWith('file://')) {
-      const i = item.playerUrl.indexOf('#v=');
-      if (i !== -1) return relayBase + 'player.html' + item.playerUrl.slice(i);
-    }
-    return item.playerUrl;
+})
+search.oninput = () => {
+  query = search.value
+  render()
+  window.scrollTo(0, 0)
+}
+// Begin the encrypted download while the user types. No decrypted data
+// exists until submit, and the same worker is reused for relay updates.
+$('#vault-pass-input').addEventListener('focus', () => {
+  if (!onDisk && !vault && !standby && window.Worker) {
+    standby = workerSession()
+    standby.send({ warm: true }).catch(() => {})
   }
-
-  function renderCardHtml(item) {
-    const isFav = favorites.includes(item.id);
-    const actors = getVideoActors(item);
-    const primaryActor = actors[0] || 'Performer';
-    const modelsHtml = actors.map((act) => {
-      const isStudioCast = act === 'Nubiles Cast' || act === 'Curated Performer';
-      return `<button type="button" class="card-actor-pill ${isStudioCast ? 'pill-studio' : ''}" data-actor="${act}" title="Filter archive by actor: ${act}"><span>👤</span> ${act}</button>`;
-    }).join(' ');
-
-    const badgesHtml = item.badges
-      .map((b) => {
-        let cls = 'badge';
-        const bl = b.toLowerCase();
-        if (bl.includes('studio') || bl.includes('master') || bl.includes('🎨')) cls += ' badge-studio';
-        else if (bl.includes('pov') || bl.includes('💃')) cls += ' badge-pov';
-        else if (bl.includes('👗')) cls += ' badge-wardrobe';
-        else if (bl.includes('3d')) cls += ' badge-3d';
-        else if (bl.includes('4k') || bl.includes('hd') || bl.includes('1080p') || bl.includes('60fps') || bl.includes('⏱')) cls += ' badge-quality';
-        return `<span class="${cls}" data-filter-term="${b.replace(/^[🎨💃👗⏱]\s*/, '')}" style="cursor:pointer;" title="Click to filter by ${b}">${b}</span>`;
-      })
-      .join('');
-
-    const posesHtml = (item.poses && item.poses.length)
-      ? item.poses.map((p) => `<span class="badge badge-pov" data-filter-term="${p.split(' / ')[0]}" style="cursor:pointer;" title="Filter by pose: ${p}">💃 ${p}</span>`).join(' ')
-      : '';
-
-    return `
-    <article class="video-card" data-id="${item.id}">
-      <div class="card-header">
-        <div class="card-topline">
-          <span class="card-franchise">${item.franchiseName}</span>
-          <div style="display:inline-flex;align-items:center;gap:6px;">
-            ${item.duration && item.duration !== 'Full Length' ? `<span class="badge badge-quality">⏱ ${item.duration}</span>` : ''}
-            <span class="badge" style="background:var(--terracotta);color:#fff;font-weight:600;">${item.typeName || 'Feature'}</span>
-            <button class="star-btn ${isFav ? 'starred' : ''}" data-fav-id="${item.id}" title="${isFav ? 'Remove from favorites' : 'Add to favorites'}" aria-label="Toggle favorite">
-              ${isFav ? '★' : '☆'}
-            </button>
-          </div>
-        </div>
-        <h2 class="card-title">${item.title}</h2>
-        <div class="card-actor-row">
-          <span class="card-actor-label">👤 <strong>Model:</strong></span>
-          <div class="card-actor-tags">
-            ${modelsHtml}
-          </div>
-        </div>
-        <p class="card-meta">
-          ${item.creator ? `<span class="badge badge-studio" data-filter-term="${item.creator}" style="cursor:pointer;font-size:11px;padding:2px 7px;" title="Click to filter by creator: ${item.creator}">🎨 ${item.creator}</span>` : ''}
-          ${item.franchiseName ? ` • <span style="font-size:12px;color:var(--muted);">${item.franchiseName}</span>` : ''}
-        </p>
-        <div class="card-meta" style="margin-top:4px;font-size:12px;line-height:1.5;color:var(--muted);">
-          ${posesHtml ? `<div style="margin-bottom:4px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;"><strong style="color:var(--ink);font-size:11px;">Poses:</strong> ${posesHtml}</div>` : ''}
-          <div>
-            ${item.outfit ? `<span>👗 <strong>Attire:</strong> ${item.outfit}</span>` : ''}
-            ${item.setting ? ` • <span>🏛️ <strong>Scene:</strong> ${item.setting}</span>` : ''}
-            ${item.stats ? ` • <span>📊 ${item.stats}</span>` : ''}
-          </div>
-        </div>
-        <div class="card-keys-row">
-          <span class="key-badge" data-key="${item.layer1Key}" title="Click to copy Layer 1 Key">
-            <strong>L1:</strong> ${item.layer1Key}
-          </span>
-          <span class="key-badge" data-key="${item.layer2Key}" title="Click to copy Layer 2 Key">
-            <strong>L2:</strong> ${item.layer2Key}
-          </span>
-        </div>
-        <div class="badges-row">
-          ${badgesHtml}
-        </div>
-      </div>
-
-      <div class="card-actions">
-        <div class="card-primary-acts">
-          <a href="${getPlayerHref(item)}" target="_blank" rel="noreferrer noopener" class="btn-player-primary" title="Launch Built-in 4K Studio Player">
-            <span>▶</span> Launch 4K Studio Player
-          </a>
-        </div>
-        <button class="btn-cloak" data-id="${item.id}" title="Copy 2-Layer Cloaked URL">
-          <span>🔒</span> Copy Cloak
-        </button>
-        <div class="card-sub-acts">
-          <button class="act" data-action="details" data-id="${item.id}">Details &amp; Keys</button>
-          <button class="act act-filter-actor" data-actor="${primaryActor}" title="Filter library by actor: ${primaryActor}">Find Actor 👤</button>
-          <a href="${item.cloakUrl}" target="_blank" rel="noreferrer noopener" class="act act-accent" title="Open 2-Layer Cloak decryptor">Cloak ↗</a>
-        </div>
-      </div>
-    </article>
-    `;
-  }
-
-  const TYPE_META = {
-    '3d-animation': { name: '3D Animation', icon: '🎬' },
-    '2d-anime': { name: '2D Animation', icon: '🎨' },
-    'compilation': { name: 'Compilations & Anthologies', icon: '📚' },
-    'ensemble': { name: 'Duos & Ensembles', icon: '👥' },
-    'solo': { name: 'Solo Features', icon: '⭐' },
-    'portal': { name: 'Archive Portals', icon: '🏛️' }
-  };
-
-  // ── Render Cards & Sub-Sections ──
-  function render() {
-    const list = getFilteredVideos();
-    resultsCount.textContent = `${list.length} ${list.length === 1 ? 'title' : 'titles'} found`;
-
-    if (list.length === 0) {
-      cardsContainer.innerHTML = `
-        <div style="text-align: center; padding: 48px 16px; color: var(--muted);">
-          <p style="font-size: 16px; margin-bottom: 8px;">No matching entries found.</p>
-          <button id="reset-filter-btn" class="act act-strong">Clear search & filters</button>
-        </div>
-      `;
-      const resetBtn = document.getElementById('reset-filter-btn');
-      if (resetBtn) {
-        resetBtn.addEventListener('click', () => {
-          searchQuery = '';
-          searchInput.value = '';
-          clearSearchBtn.hidden = true;
-          activeFilter = 'all';
-          activeTypeFilter = 'all';
-          activeActorFilter = 'all';
-          updateFilterChipUI();
-          updateActorFilterUI();
-          render();
-        });
-      }
-      return;
-    }
-
-    if (activeGroupMode === 'type') {
-      const presentTypes = Array.from(new Set(list.map((v) => v.type)));
-      let html = '';
-      presentTypes.forEach((typeKey) => {
-        const groupItems = list.filter((v) => v.type === typeKey);
-        if (groupItems.length === 0) return;
-        const meta = TYPE_META[typeKey] || { name: groupItems[0].typeName || typeKey, icon: '💎' };
-        html += `
-          <section class="section-group">
-            <div class="section-head">
-              <div class="section-head-left">
-                <span class="section-icon">${meta.icon}</span>
-                <h3 class="section-title">${meta.name}</h3>
-              </div>
-              <span class="section-count-badge">${groupItems.length} ${groupItems.length === 1 ? 'title' : 'titles'}</span>
-            </div>
-            <div class="cards-grid">
-              ${groupItems.map(renderCardHtml).join('')}
-            </div>
-          </section>
-        `;
-      });
-      cardsContainer.innerHTML = html;
-    } else if (activeGroupMode === 'franchise') {
-      const groups = {};
-      list.forEach((v) => {
-        if (!groups[v.franchiseName]) groups[v.franchiseName] = [];
-        groups[v.franchiseName].push(v);
-      });
-      let html = '';
-      Object.keys(groups).sort().forEach((fName) => {
-        const gItems = groups[fName];
-        html += `
-          <section class="section-group">
-            <div class="section-head">
-              <div class="section-head-left">
-                <span class="section-icon">🏷️</span>
-                <h3 class="section-title">${fName}</h3>
-              </div>
-              <span class="section-count-badge">${gItems.length} ${gItems.length === 1 ? 'title' : 'titles'}</span>
-            </div>
-            <div class="cards-grid">
-              ${gItems.map(renderCardHtml).join('')}
-            </div>
-          </section>
-        `;
-      });
-      cardsContainer.innerHTML = html;
-    } else if (activeGroupMode === 'creator') {
-      const groups = {};
-      list.forEach((v) => {
-        const cName = v.creator || 'Curated Studio';
-        if (!groups[cName]) groups[cName] = [];
-        groups[cName].push(v);
-      });
-      let html = '';
-      Object.keys(groups).sort().forEach((cName) => {
-        const gItems = groups[cName];
-        html += `
-          <section class="section-group">
-            <div class="section-head">
-              <div class="section-head-left">
-                <span class="section-icon">🎨</span>
-                <h3 class="section-title">${cName}</h3>
-              </div>
-              <span class="section-count-badge">${gItems.length} ${gItems.length === 1 ? 'title' : 'titles'}</span>
-            </div>
-            <div class="cards-grid">
-              ${gItems.map(renderCardHtml).join('')}
-            </div>
-          </section>
-        `;
-      });
-      cardsContainer.innerHTML = html;
-    } else {
-      cardsContainer.innerHTML = `
-        <div class="cards-grid">
-          ${list.map(renderCardHtml).join('')}
-        </div>
-      `;
-    }
-
-    // Attach card action listeners
-    attachCardListeners();
-  }
-
-  function attachCardListeners() {
-    // Key badges: 1-click copy key
-    cardsContainer.querySelectorAll('.key-badge').forEach((badge) => {
-      badge.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const key = badge.getAttribute('data-key');
-        if (key) {
-          copyToClipboard(key, `Copied passphrase: ${key}`);
-        }
-      });
-    });
-
-    // Copy 2-Layer Cloaked URL button
-    cardsContainer.querySelectorAll('.btn-cloak').forEach((btn) => {
-      btn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const id = btn.getAttribute('data-id');
-        const item = VIDEO_DATA.find((v) => v.id === id);
-        if (!item) return;
-
-        const originalText = btn.innerHTML;
-        btn.innerHTML = `<span>✓</span> Copied!`;
-        btn.style.borderColor = 'var(--moss)';
-
-        await copyToClipboard(
-          item.cloakUrl,
-          `2-Layer Cloaked URL copied! (L1: ${item.layer1Key} ➔ L2: ${item.layer2Key})`
-        );
-
-        setTimeout(() => {
-          btn.innerHTML = originalText;
-          btn.style.borderColor = '';
-        }, 1800);
-      });
-    });
-
-    // Details / Shield button
-    cardsContainer.querySelectorAll('[data-action="details"]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const id = btn.getAttribute('data-id');
-        openShieldModal(id);
-      });
-    });
-
-    // Favorite Star button
-    cardsContainer.querySelectorAll('.star-btn').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const id = btn.getAttribute('data-fav-id');
-        if (id) toggleFavorite(id);
-      });
-    });
-
-    // Clickable Actor pills and "Find Actor" buttons on cards
-    cardsContainer.querySelectorAll('.card-actor-pill, .act-filter-actor').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const actor = btn.getAttribute('data-actor');
-        if (actor) {
-          setActorFilter(actor);
-        }
-      });
-    });
-
-    // Clickable creator / pose / metadata filter badges on cards
-    cardsContainer.querySelectorAll('[data-filter-term]').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const term = el.getAttribute('data-filter-term');
-        if (!term) return;
-        searchQuery = term;
-        searchInput.value = term;
-        clearSearchBtn.hidden = false;
-        syncQuickTags();
-        render();
-        showToast(`Filtered by: ${term}`);
-      });
-    });
-  }
-
-  // ── Shield Modal ──
-  function openShieldModal(id) {
-    const item = VIDEO_DATA.find((v) => v.id === id);
-    if (!item) return;
-    selectedVideo = item;
-
-    modalVideoTitle.textContent = item.title;
-    modalFranchise.textContent = item.franchiseName;
-    modalCharacters.textContent = (getVideoActors(item) || item.characters).join(', ');
-
-    const modalCreator = document.getElementById('modal-creator');
-    if (modalCreator) modalCreator.textContent = item.creator || 'Curated Studio';
-    const modalPoses = document.getElementById('modal-poses');
-    if (modalPoses) modalPoses.textContent = (item.poses && item.poses.length) ? item.poses.join(' • ') : 'Multi-Angle';
-    const modalAttireSetting = document.getElementById('modal-attire-setting');
-    if (modalAttireSetting) modalAttireSetting.textContent = [item.outfit, item.setting].filter(Boolean).join(' • ') || 'Studio Scene';
-    const modalStats = document.getElementById('modal-stats');
-    if (modalStats) modalStats.textContent = item.stats || item.duration || item.resolution || '1080p HD';
-
-    if (modalLayer1Key) modalLayer1Key.textContent = item.layer1Key;
-    if (modalLayer2Key) modalLayer2Key.textContent = item.layer2Key;
-    if (modalPlayerAnchor) modalPlayerAnchor.href = getPlayerHref(item);
-    if (modalCloakAnchor) modalCloakAnchor.href = item.cloakUrl;
-    const modalCloakSub = document.getElementById('modal-cloak-sub');
-    if (modalCloakSub) {
-      modalCloakSub.textContent = `Encrypted URL (L1: ${item.layer1Key} ➔ L2: ${item.layer2Key})`;
-    }
-
-    shieldDialog.showModal();
-  }
-
-  if (modalLayer1Key) {
-    modalLayer1Key.addEventListener('click', () => {
-      if (selectedVideo && selectedVideo.layer1Key) {
-        copyToClipboard(selectedVideo.layer1Key, `Layer 1 key copied: ${selectedVideo.layer1Key}`);
-      }
-    });
-  }
-
-  if (modalLayer2Key) {
-    modalLayer2Key.addEventListener('click', () => {
-      if (selectedVideo && selectedVideo.layer2Key) {
-        copyToClipboard(selectedVideo.layer2Key, `Layer 2 key copied: ${selectedVideo.layer2Key}`);
-      }
-    });
-  }
-
-  modalCloseBtn.addEventListener('click', () => {
-    shieldDialog.close();
-  });
-
-  shieldDialog.addEventListener('click', (e) => {
-    if (e.target === shieldDialog) shieldDialog.close();
-  });
-
-  modalCopyCloakBtn.addEventListener('click', () => {
-    if (!selectedVideo) return;
-    copyToClipboard(
-      selectedVideo.cloakUrl,
-      `2-Layer Cloaked URL copied! (L1: ${selectedVideo.layer1Key} ➔ L2: ${selectedVideo.layer2Key})`
-    );
-  });
-
-  // ── Quick Jump Character Bar ──
-  function syncQuickTags() {
-    if (!characterQuickBar) return;
-    characterQuickBar.querySelectorAll('.quick-tag').forEach((b) => {
-      const tag = b.getAttribute('data-tag').toLowerCase();
-      b.classList.toggle('active', !!searchQuery && searchQuery.toLowerCase().includes(tag));
-    });
-  }
-
-  if (characterQuickBar) {
-    characterQuickBar.querySelectorAll('.quick-tag').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tag = btn.getAttribute('data-tag');
-        if (searchQuery.toLowerCase() === tag.toLowerCase()) {
-          searchQuery = '';
-          searchInput.value = '';
-          clearSearchBtn.hidden = true;
-          btn.classList.remove('active');
-        } else {
-          searchQuery = tag;
-          searchInput.value = tag;
-          clearSearchBtn.hidden = false;
-          characterQuickBar.querySelectorAll('.quick-tag').forEach((b) => b.classList.toggle('active', b === btn));
-        }
-        render();
-      });
-    });
-  }
-
-  // ── Sort Control ──
-  if (sortSelect) {
-    sortSelect.addEventListener('change', (e) => {
-      sortMode = e.target.value;
-      render();
-    });
-  }
-
-  // ── Global Search & Filters ──
-  let searchRafId = null;
-  searchInput.addEventListener('input', (e) => {
-    const val = e.target.value.trim();
-    if (searchRafId) cancelAnimationFrame(searchRafId);
-    searchRafId = requestAnimationFrame(() => {
-      searchQuery = val;
-      clearSearchBtn.hidden = !searchQuery;
-      syncQuickTags();
-      render();
-    });
-  });
-
-  clearSearchBtn.addEventListener('click', () => {
-    searchInput.value = '';
-    searchQuery = '';
-    clearSearchBtn.hidden = true;
-    syncQuickTags();
-    searchInput.focus();
-    render();
-  });
-
-  filterChips.forEach((chip) => {
-    chip.addEventListener('click', () => {
-      activeFilter = chip.getAttribute('data-filter');
-      updateFilterChipUI();
-      render();
-    });
-  });
-
-  typeFilterChips.forEach((chip) => {
-    chip.addEventListener('click', () => {
-      activeTypeFilter = chip.getAttribute('data-type');
-      updateFilterChipUI();
-      render();
-    });
-  });
-
-  modeButtons.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      activeGroupMode = btn.getAttribute('data-mode');
-      modeButtons.forEach((b) => b.classList.toggle('active', b === btn));
-      render();
-    });
-  });
-
-  function updateFilterChipUI() {
-    document.querySelectorAll('#filter-bar .filter-chip').forEach((c) => {
-      c.classList.toggle('active', c.getAttribute('data-filter') === activeFilter);
-    });
-    document.querySelectorAll('#type-filter-bar .filter-chip').forEach((c) => {
-      c.classList.toggle('active', c.getAttribute('data-type') === activeTypeFilter);
-    });
-  }
-
-  // ── Batch Copy Actions ──
-  if (copyLayer1Btn) {
-    copyLayer1Btn.addEventListener('click', () => {
-      const key = VIDEO_DATA[0]?.layer1Key;
-      if (key) {
-        copyToClipboard(key, `Layer 1 Key copied: ${key}`);
-      } else {
-        showToast('Vault must be unlocked first');
-      }
-    });
-  }
-
-  if (copyLayer2Btn) {
-    copyLayer2Btn.addEventListener('click', () => {
-      const key = VIDEO_DATA[0]?.layer2Key;
-      if (key) {
-        copyToClipboard(key, `Layer 2 Key copied: ${key}`);
-      } else {
-        showToast('Vault must be unlocked first');
-      }
-    });
-  }
-
-  if (copyAllCloakBtn) {
-    copyAllCloakBtn.addEventListener('click', () => {
-      const filtered = getFilteredVideos();
-      const text = filtered
-        .map((v) => `# ${v.title} (${v.franchiseName})\n${v.cloakUrl}`)
-        .join('\n\n');
-      copyToClipboard(
-        text,
-        `Copied all ${filtered.length} 2-Layer Cloaked URLs!`
-      );
-    });
-  }
-
-  // ── Theme Toggle ──
-  const storedTheme = localStorage.getItem('understory-theme');
-  if (storedTheme) {
-    document.body.setAttribute('data-theme', storedTheme);
-  }
-
-  themeToggle.addEventListener('click', () => {
-    const current = document.body.getAttribute('data-theme');
-    let next;
-    if (current === 'dark') {
-      next = 'light';
-    } else if (current === 'light') {
-      next = 'dark';
-    } else {
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      next = prefersDark ? 'light' : 'dark';
-    }
-    document.body.setAttribute('data-theme', next);
-    localStorage.setItem('understory-theme', next);
-    showToast(`Switched to ${next} theme`);
-  });
-
-  // ── Camouflage / Decoy Mode ──
-  function toggleCamouflage() {
-    const isHidden = decoyView.hidden;
-    decoyView.hidden = !isHidden;
-    if (!isHidden) {
-      showToast('Camouflage mode disabled');
-    }
-  }
-
-  camouflageBtn.addEventListener('click', toggleCamouflage);
-  decoyExitBtn.addEventListener('click', toggleCamouflage);
-
-  // Esc key closes modal or toggles camouflage
-  window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      if (shieldDialog.open) {
-        shieldDialog.close();
-      } else {
-        toggleCamouflage();
-      }
-    }
-  });
-
-  // ── Boot / Initialization ──
-  try { localStorage.removeItem('understory_cached_lan'); } catch (e) {}
-
-  // Check for #pass= in URL or existing session
-  const hashMatch = location.hash.match(/pass=([^&]+)/);
-  const sessionPass = sessionStorage.getItem('understory_session_pass');
-  if (hashMatch) {
-    history.replaceState(null, '', window.location.pathname);
-    attemptUnlock(decodeURIComponent(hashMatch[1]));
-  } else if (sessionPass) {
-    attemptUnlock(sessionPass);
-  } else {
-    // Focus password input
-    vaultPassInput.focus();
-  }
-})();
+})
+$('#vault-unlock-form').onsubmit = (e) => {
+  e.preventDefault()
+  unlock($('#vault-pass-input').value.trim())
+}
+try {
+  sessionStorage.removeItem('understory_session_pass')
+  localStorage.removeItem('understory_cached_lan')
+} catch {}
+if (location.hash.includes('pass=')) {
+  const pass = new URLSearchParams(location.hash.slice(1)).get('pass')
+  history.replaceState(null, '', location.pathname)
+  unlock(pass)
+}
